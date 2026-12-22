@@ -358,7 +358,7 @@ with st.sidebar:
     st.divider()
     st.caption(
         "**Data** IBM AML HI-Small (synthetic)  \n"
-        f"**Model** LightGBM {CARD.get('Version', '').replace(' (demo)', '')}  \n"
+        f"**Model** {CARD.get('Model type', 'LightGBM')} {CARD.get('Version', '').replace(' (demo)', '')}  \n"
         f"**Baseline** 6-scenario rules  \n**Test** {period(kpis.test_period)}"
     )
     with st.expander("Model card"):
@@ -436,12 +436,13 @@ with tabs[0]:
 # ---------- Model ----------
 with tabs[1]:
     n_feat = int(ADOPTED.features) if ADOPTED is not None else len(sg)
-    trees = f" · {int(ADOPTED.trees)} trees" if ADOPTED is not None else ""
+    trees = f" · {int(ADOPTED.trees)} trees" if ADOPTED is not None and pd.notna(ADOPTED.get("trees")) else ""
+    model_type = CARD.get("Model type", "LightGBM")
     share = sg.groupby("group").mean_abs_shap.sum() / sg.mean_abs_shap.sum()
     steps = [
         ("Ledger", "sender, receiver, amount, time"),
         ("Features", f"{n_feat}: transaction, velocity, graph"),
-        ("Model", f"LightGBM{trees}"),
+        ("Model", f"{model_type}{trees}"),
         ("Score", "probability per txn"),
         ("Threshold", f"{DEFAULT_BUDGET} alerts/day"),
         ("Explain", "SHAP per alert"),
@@ -489,7 +490,8 @@ with tabs[1]:
             pending()
         else:
             v = variants.set_index("variant")
-            full, nog = float(v.loc["Model, seed 0", "test"]), float(v.loc["Without graph features", "test"])
+            full_key = "Model" if "Model" in v.index else "Model, seed 0"
+            full, nog = float(v.loc[full_key, "test"]), float(v.loc["Without graph features", "test"])
             st.metric("PR-AUC without them", f"{nog:.2f}", f"{nog - full:+.2f} vs full model",
                       help="Retrained without the graph features: same data, same settings.")
             d = pd.DataFrame({"name": ["Full model", "No graph", "Rules"],
@@ -644,7 +646,7 @@ with tabs[4]:
         with st.container(border=True):
             card_head("Version log", "One change per version · decisions on validation and drift, never on test")
             view = pd.DataFrame({
-                "Version": runs.version, "Change": runs.change, "Why": runs.reason,
+                "Version": runs.version, "Model": runs.get("model", pd.Series([""] * len(runs))), "Change": runs.change, "Why": runs.reason,
                 "Val PR-AUC": runs.valid_pr_auc.round(3), "Test PR-AUC": runs.test_pr_auc.round(3),
                 "Detection": [pct(v) for v in runs.detection], "Max feature PSI": runs.max_feature_psi.round(2),
                 "Tests": [f"{p_}/{t_}" for p_, t_ in zip(runs.tests_passed, runs.tests_total)], "Decision": runs.decision,

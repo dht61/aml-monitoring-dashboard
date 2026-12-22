@@ -1,6 +1,6 @@
 """Laundering-transaction ranker on IBM's synthetic AML data (HI-Small).
 
-Builds time-aware velocity and graph features, trains LightGBM on the early days, picks
+Builds time-aware velocity and graph features, trains a scikit-learn model on the early days, picks
 thresholds on the next 2 days, evaluates on the last 3 full days, compares against a rules
 engine tuned on the training days, and writes the dashboard datasets as JSON ({rows, meta}).
 Each run also scores red-flag indicators, runs a validation test suite, appends to the run
@@ -13,6 +13,7 @@ import hashlib
 import json
 import math
 import os
+import pickle
 import re
 import shutil
 import time
@@ -22,20 +23,26 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import scipy.sparse as sp
-import lightgbm as lgb
+import shap
+from sklearn.ensemble import HistGradientBoostingClassifier
+from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import average_precision_score, roc_auc_score, precision_recall_curve
+from sklearn.preprocessing import StandardScaler
 
 DAY, HOUR = 86400, 3600
 
 # Each version is one documented change on top of the previous one.
 VERSIONS = {
-    "v1.0": dict(window=None, drop=[], change="Baseline", reason="First version."),
-    "v1.1": dict(window=3 * DAY, drop=[], change="'To date' counts replaced by 72-hour windows",
-                 reason="v1.0 breached the feature PSI limit: cumulative counts grow with time by construction."),
-    "v1.2": dict(window=3 * DAY, drop=["dow"], change="Day of week removed",
-                 reason="Only 4 training days, and Thursday appears in test but never in training, "
-                        "so a weekday effect can't be validated."),
+    "v1.0": dict(model="logreg", window=None, change="Baseline: logistic regression",
+                 reason="Start with the simplest transparent model: one weight per feature."),
+    "v1.1": dict(model="gboost", window=None, min_gain=0.02, change="Gradient boosting instead of logistic regression",
+                 reason="Red flags matter in combination (a new payee right after receiving money); "
+                        "a linear model can't combine them. A more complex model must gain 0.02+ PR-AUC on validation."),
+    "v1.2": dict(model="gboost", window=3 * DAY, change="'To date' counts replaced by 72-hour windows",
+                 reason="Feature PSI breach: cumulative counts grow with time by construction."),
 }
+# Day of week is never used: only 4 training days, and Thursday appears in test but never in training.
+DROP = ["dow"]
 ap_ = argparse.ArgumentParser()
 ap_.add_argument("--version", default="v1.2", choices=list(VERSIONS))
 ARGS = ap_.parse_args()
@@ -324,7 +331,7 @@ CAT = ["fmt", "cur_paid", "cur_recv"]
 for c in CAT:
     F[c] = pd.Categorical(F[c], categories=sorted(F.loc[tr, c].unique()))
 hour_all, dow_all = F["hour"].to_numpy(), F["dow"].to_numpy()
-F = F.drop(columns=CFG["drop"])
+F = F.drop(columns=DROP)
 FEATURES = list(F.columns)
 CALENDAR = {"hour", "dow"}
 log("version", VERSION, "n features", len(FEATURES))
@@ -460,20 +467,103 @@ rule_score = (rule_hits * rule_prec).max(axis=1) + 1e-3 * rule_hits.sum(axis=1) 
     + 1e-5 * (log_amt - log_amt.min()) / (log_amt.max() - log_amt.min() + 1e-9)
 
 # ----------------------------------------------------------------------------- model (challenger)
-log("training LightGBM", int(tr.sum()), "rows, positives", int(y[tr].sum()))
-params = dict(n_estimators=3000, learning_rate=0.05, num_leaves=63, min_child_samples=200, subsample=0.8,
-              subsample_freq=1, colsample_bytree=0.8, reg_lambda=1.0, n_jobs=NCPU, random_state=SEED,
-              deterministic=True, force_row_wise=True, verbose=-1, metric="average_precision")
-clf = lgb.LGBMClassifier(**params)
-clf.fit(F[tr], y[tr], eval_set=[(F[va], y[va])],
-        callbacks=[lgb.early_stopping(100, verbose=False), lgb.log_evaluation(100)])
-booster = clf.booster_
-best_iter = clf.best_iteration_
-model_path = OUT / "model.txt"
-booster.save_model(str(model_path), num_iteration=best_iter)
+class LogReg:
+    """Logistic regression: signed-log numerics, median fill + missing flags, one-hot categoricals, standardised."""
+    name = "Logistic regression"
+
+    def __init__(self, cols, yy):
+        self.cols = list(cols)
+        num = [c for c in cols if c not in CAT]
+        Xn = F[num].to_numpy(dtype=np.float64)
+        Xn = np.sign(Xn) * np.log1p(np.abs(Xn))
+        miss = np.isnan(Xn)
+        Xn = np.where(miss, np.nan_to_num(np.nanmedian(Xn[tr], axis=0)), Xn)
+        mcols = np.where(miss[tr].any(axis=0))[0]
+        parts, cmap = [Xn, miss[:, mcols].astype(np.float64)], num + [num[j] for j in mcols]
+        for c in [c for c in cols if c in CAT]:
+            d = pd.get_dummies(F[c]).to_numpy(dtype=np.float64)
+            parts.append(d)
+            cmap += [c] * d.shape[1]
+        X = np.hstack(parts)
+        del Xn, miss, parts
+        self.sc = StandardScaler().fit(X[tr])
+        self.X = self.sc.transform(X).astype(np.float32)
+        del X
+        self.cmap = np.array(cmap)
+        self.m = LogisticRegression(max_iter=1000).fit(self.X[tr], yy[tr])
+        self.trees = None
+
+    def proba(self, rows=slice(None)):
+        return self.m.predict_proba(self.X[rows])[:, 1]
+
+    def contrib(self, rows):
+        # exact for a linear model: weight x standardised value (training mean is 0), base = intercept
+        c = self.X[rows].astype(np.float64) * self.m.coef_[0]
+        out = np.column_stack([c[:, self.cmap == f].sum(axis=1) for f in self.cols])
+        return out, float(self.m.intercept_[0])
+
+    def dump(self):
+        return pickle.dumps((self.m, self.sc))
+
+
+class GBoost:
+    """sklearn HistGradientBoosting; tree count picked on the validation days; SHAP from shap.TreeExplainer."""
+    name = "Gradient boosting"
+    PRM = dict(learning_rate=0.05, max_leaf_nodes=63, min_samples_leaf=200, l2_regularization=1.0,
+               early_stopping=False, random_state=SEED)
+
+    def __init__(self, cols, yy, n_iter=None):
+        self.cols = list(cols)
+        X = np.empty((n, len(cols)), dtype=np.float32)
+        for j, c in enumerate(cols):
+            if c in CAT:
+                v = F[c].cat.codes.to_numpy().astype(np.float32)
+                v[v < 0] = np.nan
+            else:
+                v = F[c].to_numpy(dtype=np.float32)
+            X[:, j] = v
+        self.X = X
+        if n_iter is None:
+            m = HistGradientBoostingClassifier(**dict(self.PRM, max_iter=600)).fit(X[tr], yy[tr])
+            best, best_ap = 10, -1.0
+            for i, pp in enumerate(m.staged_predict_proba(X[va])):
+                if (i + 1) % 10 == 0:
+                    a = average_precision_score(y[va], pp[:, 1])
+                    if a > best_ap:
+                        best, best_ap = i + 1, a
+            n_iter = best
+            log("trees chosen on validation", n_iter, "PR-AUC", round(best_ap, 4))
+        self.m = HistGradientBoostingClassifier(**dict(self.PRM, max_iter=n_iter)).fit(X[tr], yy[tr])
+        self.trees = int(self.m.n_iter_)
+
+    def proba(self, rows=slice(None)):
+        return self.m.predict_proba(self.X[rows])[:, 1]
+
+    def contrib(self, rows):
+        ex = shap.TreeExplainer(self.m)
+        sv = ex.shap_values(self.X[rows])
+        sv = np.asarray(sv[-1] if isinstance(sv, list) else sv)
+        if sv.ndim == 3:
+            sv = sv[..., -1]
+        base = float(np.atleast_1d(ex.expected_value)[-1])
+        k = min(200, len(rows))
+        err = np.abs(sv[:k].sum(axis=1) + base - self.m.decision_function(self.X[rows][:k])).max()
+        log("shap additivity check, max error", float(err))
+        return sv.astype(np.float64), base
+
+    def dump(self):
+        return pickle.dumps(self.m)
+
+
+MODEL_CLASS = {"logreg": LogReg, "gboost": GBoost}[CFG["model"]]
+log("training", MODEL_CLASS.name, int(tr.sum()), "rows, positives", int(y[tr].sum()))
+MDL = MODEL_CLASS(FEATURES, y)
+best_iter = MDL.trees
+model_path = OUT / "model.pkl"
+model_path.write_bytes(MDL.dump())
 model_sha = sha256_file(model_path)
-p = clf.predict_proba(F, num_iteration=best_iter)[:, 1]
-log("best iteration", best_iter)
+p = MDL.proba()
+log("model trained, trees", best_iter)
 
 ap = {"model": {}, "rules": {}}
 for name, sc in [("model", p), ("rules", rule_score)]:
@@ -692,18 +782,19 @@ def ground_text(name, i):
 TYP_SIGNS = {ty: {i[0] for i in INDICATORS if ty in i[4]} - {"New payee"} for ty in NAMED}
 day_scores = {d: np.sort(p[(df["date"] == d).to_numpy()]) for d in test_days}
 
-# ----------------------------------------------------------------------------- SHAP (LightGBM TreeSHAP via pred_contrib)
+# ----------------------------------------------------------------------------- SHAP (exact for both model types)
 log("shap")
 rng = np.random.default_rng(SEED)
 te_idx = np.where(te)[0]
 sample = rng.choice(te_idx, size=min(20000, len(te_idx)), replace=False)
-contrib = booster.predict(F.iloc[sample], num_iteration=best_iter, pred_contrib=True)
+phi_s, base_s = MDL.contrib(sample)
+contrib = np.column_stack([phi_s, np.full(len(sample), base_s)])
 phi = contrib[:, :-1]
 mean_abs = np.abs(phi).mean(axis=0)
 order = np.argsort(-mean_abs)
 glob = [{"feature": FEATURES[j], "label": LABEL[FEATURES[j]], "group": GROUP[FEATURES[j]],
          "mean_abs_shap": float(mean_abs[j]), "rank": r + 1} for r, j in enumerate(order)]
-write_dataset("shap_global", glob, "Global feature importance: mean |SHAP value| (log-odds) over 20,000 random test transactions, from LightGBM's TreeSHAP.")
+write_dataset("shap_global", glob, "Global feature importance: mean |SHAP value| (log-odds) over 20,000 random test transactions.")
 
 pts = []
 top8 = [FEATURES[j] for j in order[:8]]
@@ -725,7 +816,8 @@ write_dataset("shap_points", pts, "Beeswarm data: per top-8 feature, 400 test tr
 alerts = np.where(te & flag_m)[0]
 queue_idx = rng.choice(alerts, size=min(60, len(alerts)), replace=False)
 queue_idx = queue_idx[np.argsort(-p[queue_idx])]
-contrib_q = booster.predict(F.iloc[queue_idx], num_iteration=best_iter, pred_contrib=True)
+phi_q, base_q = MDL.contrib(queue_idx)
+contrib_q = np.column_stack([phi_q, np.full(len(queue_idx), base_q)])
 queue, local = [], []
 for n_, (ii, row_c) in enumerate(zip(queue_idx, contrib_q)):
     aid = f"A-{n_ + 1:03d}"
@@ -836,24 +928,19 @@ dq.append({"check": "Currencies converted to USD", "value": len(rate), "status":
 write_dataset("data_quality", dq, "Data-quality checks run before modelling.")
 
 # ----------------------------------------------------------------------------- validation tests
-# Extra fits for the evidence: other seeds, ablations, a shuffled-label control, and a simple benchmark.
+# Extra fits for the evidence: two ablations and a shuffled-label control, same model type and tree count.
 rng_v = np.random.default_rng(SEED + 1)
 
 
-def fit_eval(cols, ytr=None, seed=SEED, n_est=3000):
-    c = lgb.LGBMClassifier(**dict(params, n_estimators=n_est, random_state=seed))
-    yy = y if ytr is None else ytr
-    c.fit(F.loc[tr, cols], yy[tr], eval_set=[(F.loc[va, cols], y[va])], callbacks=[lgb.early_stopping(100, verbose=False)])
-    sv = c.predict_proba(F.loc[va, cols], num_iteration=c.best_iteration_)[:, 1]
-    st_ = c.predict_proba(F.loc[te, cols], num_iteration=c.best_iteration_)[:, 1]
-    return average_precision_score(y[va], sv), average_precision_score(y[te], st_)
+def fit_eval(cols, ytr=None):
+    kw = {} if MODEL_CLASS is LogReg else {"n_iter": max(int(best_iter), 10)}
+    mm = MODEL_CLASS(cols, y if ytr is None else ytr, **kw)
+    out = average_precision_score(y[va], mm.proba(va)), average_precision_score(y[te], mm.proba(te))
+    del mm
+    return out
 
 
-variants = [{"variant": "Model, seed 0", "group": "Model", "valid": ap["model"]["valid"][0], "test": ap["model"]["test"][0]}]
-for sd in (1, 2):
-    log("validation fit: seed", sd)
-    v_, t_ = fit_eval(FEATURES, seed=sd)
-    variants.append({"variant": f"Model, seed {sd}", "group": "Model", "valid": v_, "test": t_})
+variants = [{"variant": "Model", "group": "Model", "valid": ap["model"]["valid"][0], "test": ap["model"]["test"][0]}]
 log("validation fit: no graph features")
 v_, t_ = fit_eval([f for f in FEATURES if GROUP[f] != "Graph"])
 variants.append({"variant": "Without graph features", "group": "Ablation", "valid": v_, "test": t_})
@@ -863,35 +950,18 @@ variants.append({"variant": "Without payment type", "group": "Ablation", "valid"
 log("validation fit: shuffled labels")
 ysh = y.copy()
 ysh[tr] = rng_v.permutation(y[tr])
-v_, t_ = fit_eval(FEATURES, ytr=ysh, n_est=300)
+v_, t_ = fit_eval(FEATURES, ytr=ysh)
 variants.append({"variant": "Shuffled labels", "group": "Control", "valid": v_, "test": t_})
-
-log("validation fit: logistic regression")
-from sklearn.linear_model import LogisticRegression
-from sklearn.preprocessing import StandardScaler
-num_cols = [f for f in FEATURES if f not in CAT]
-use = tr | va | te
-Xn = F.loc[use, num_cols].to_numpy(dtype=np.float64)
-Xn = np.sign(Xn) * np.log1p(np.abs(Xn))
-miss = np.isnan(Xn)
-tr_u, va_u, te_u = tr[use], va[use], te[use]
-Xn = np.where(miss, np.nan_to_num(np.nanmedian(Xn[tr_u], axis=0)), Xn)
-X_lr = np.hstack([Xn, miss[:, miss[tr_u].any(axis=0)], pd.get_dummies(F.loc[use, CAT]).to_numpy(dtype=np.float64)])
-del Xn, miss
-sc_ = StandardScaler().fit(X_lr[tr_u])
-X_lr = sc_.transform(X_lr)
-lr = LogisticRegression(max_iter=500).fit(X_lr[tr_u], y[use][tr_u])
-s_lr = lr.predict_proba(X_lr)[:, 1]
-variants.append({"variant": "Logistic regression", "group": "Benchmark",
-                 "valid": average_precision_score(y[use][va_u], s_lr[va_u]), "test": average_precision_score(y[use][te_u], s_lr[te_u])})
-del X_lr
 variants.append({"variant": "Rules engine", "group": "Incumbent", "valid": ap["rules"]["valid"][0], "test": ap["rules"]["test"][0]})
 variants.append({"variant": "Random", "group": "Control", "valid": y[va].mean(), "test": y[te].mean()})
-write_dataset("validation_variants", variants, "PR-AUC on validation and test for the model (3 seeds), two ablations, a shuffled-label control, a logistic-regression benchmark, the rules engine and random ranking.")
+write_dataset("validation_variants", variants, "PR-AUC on validation and test for the model, two ablations (no graph features, no payment type), a shuffled-label control, the rules engine and random ranking.")
 
 vt = {v["variant"]: v for v in variants}
-seed_test = np.array([v["test"] for v in variants if v["group"] == "Model"])
 full_te, full_va = ap["model"]["test"][0], ap["model"]["valid"][0]
+rng_b = np.random.default_rng(SEED + 2)
+yt_, pt_ = y[te], p[te]
+boots = [average_precision_score(yt_[ix], pt_[ix]) for ix in (rng_b.integers(0, len(yt_), len(yt_)) for _ in range(100))]
+b_lo, b_hi = np.percentile(boots, [2.5, 97.5])
 cal_ok = [r for r in cal_rows if r["n"] >= 100]
 cal_gap = max(abs(r["mean_predicted"] - r["observed_rate"]) for r in cal_ok)
 test_daily = [r for r in daily if r["date"] in test_days]
@@ -908,10 +978,8 @@ add_test("Out-of-time performance", "Test PR-AUC at least 90% of validation", f"
 add_test("Beats current rules", "Higher PR-AUC and detection at the same budget",
          f"PR-AUC {full_te:.3f} vs {ap['rules']['test'][0]:.3f}; detection {op_m['recall']:.0%} vs {op_r['recall']:.0%}",
          full_te > ap["rules"]["test"][0] and op_m["recall"] > op_r["recall"])
-add_test("Beats a simple benchmark", "PR-AUC above logistic regression on the same features",
-         f"{full_te:.3f} vs {vt['Logistic regression']['test']:.3f}", full_te > vt["Logistic regression"]["test"])
-add_test("Seed stability", "PR-AUC spread across 3 seeds under 0.02", f"{seed_test.min():.3f} to {seed_test.max():.3f}",
-         seed_test.max() - seed_test.min() < 0.02)
+add_test("Sampling uncertainty", "Bootstrap 95% interval of test PR-AUC narrower than 0.10", f"{b_lo:.3f} to {b_hi:.3f}",
+         b_hi - b_lo < 0.10)
 add_test("No leakage", "Shuffled training labels give near-random PR-AUC (under 3x random)",
          f"{vt['Shuffled labels']['test']:.4f} vs random {y[te].mean():.4f}", vt["Shuffled labels"]["test"] < 3 * y[te].mean())
 add_test("Graph features add value", "PR-AUC falls by 0.01+ without them",
@@ -948,7 +1016,7 @@ prev_runs = [json.loads(l) for l in open(log_path) if l.strip()] if log_path.exi
 prev = [r for r in prev_runs if r["decision"] == "Adopted" and r["data_sha"] == DATA_SHA[:16]]
 entry = {"run_id": RUN_ID, "version": VERSION, "generated": GENERATED, "change": CFG["change"], "reason": CFG["reason"],
          "code_sha": CODE_SHA[:16], "data_sha": DATA_SHA[:16], "model_sha": model_sha[:16], "features": len(FEATURES),
-         "trees": int(best_iter), "valid_pr_auc": full_va, "test_pr_auc": full_te, "detection": op_m["recall"],
+         "model": MDL.name, "trees": best_iter, "valid_pr_auc": full_va, "test_pr_auc": full_te, "detection": op_m["recall"],
          "precision": op_m["precision"], "alerts_per_day": op_m["alerts"] / days_te, "max_feature_psi": psi_max,
          "max_feature_psi_name": psi_feat, "tests_passed": n_pass, "tests_total": len(tests),
          "tests": [{k: t_[k] for k in ("test", "status", "result")} for t_ in tests]}
@@ -957,10 +1025,12 @@ if not prev:
     decision, why = "Adopted", "First run on this data: baseline."
 else:
     pv = prev[-1]
-    c1 = full_va >= pv["valid_pr_auc"] - 0.01
+    need = CFG.get("min_gain", -0.01)
+    c1 = full_va >= pv["valid_pr_auc"] + need
     c2 = psi_max <= max(pv["max_feature_psi"], 0.25)
     decision = "Adopted" if (c1 and c2) else "Rejected"
-    why = (f"Validation PR-AUC {full_va:.3f} vs {pv['valid_pr_auc']:.3f} in {pv['version']} (allowed fall 0.01): {'ok' if c1 else 'too low'}. "
+    rule_txt = f"needs +{need:.2f}" if need > 0 else f"allowed fall {-need:.2f}"
+    why = (f"Validation PR-AUC {full_va:.3f} vs {pv['valid_pr_auc']:.3f} in {pv['version']} ({rule_txt}): {'ok' if c1 else 'not enough'}. "
            f"Max feature PSI {psi_max:.2f} vs {pv['max_feature_psi']:.2f}: {'ok' if c2 else 'worse'}.")
 entry.update(decision=decision, decision_note=why)
 with open(log_path, "a") as f:
@@ -971,6 +1041,7 @@ log("decision", decision, why)
 # ----------------------------------------------------------------------------- model card
 import platform
 import sklearn
+ENV = f"Python {platform.python_version()}, scikit-learn {sklearn.__version__}, shap {shap.__version__}, pandas {pd.__version__}"
 ach_share = float(((df["fmt"] == "ACH").to_numpy() & te & (y == 1)).sum() / max((te & (y == 1)).sum(), 1))
 card = [
     ("Model", "Laundering-transaction ranker"),
@@ -986,19 +1057,22 @@ card = [
     ("Train / valid / test rows", f"{int(tr.sum()):,} / {int(va.sum()):,} / {int(te.sum()):,}"),
     ("Features", f"{len(FEATURES)}: transaction, velocity (1h / 24h / {'to date' if W is None else '72h'}), and graph (counterparties, pass-through, first-time pair, PageRank on the graph before validation). All use only earlier data."),
     ("Indicators", f"{len(INDICATORS)} red flags mapped from typologies to ledger fields; used for analysis and grounds for suspicion, not as model inputs."),
-    ("Algorithm", f"LightGBM gradient-boosted trees, {best_iter} trees (early stopping on validation PR-AUC)."),
+    ("Model type", MDL.name),
+    ("Algorithm", "scikit-learn LogisticRegression on standardised, signed-log features" if MDL.trees is None else
+     f"scikit-learn HistGradientBoostingClassifier, {MDL.trees} trees (count chosen on validation PR-AUC)."),
     ("Champion", f"A {len(RULES)}-scenario rules engine ({', '.join(r[0].lower() for r in RULES)}), thresholds tuned on the training days, alerts ranked by the best tripped rule's training precision."),
     ("Default threshold", f"{DEFAULT_BUDGET} alerts/day, chosen on validation (best F1)."),
     ("Test PR-AUC", f"model {full_te:.3f} vs rules {ap['rules']['test'][0]:.3f} (random = {y[te].mean():.4f})"),
     ("Validation tests", f"{n_pass} of {len(tests)} passed: " + "; ".join(f"{t_['test']} {t_['status'].upper()}" for t_ in tests)),
-    ("Explainability", "SHAP values from LightGBM's TreeSHAP (pred_contrib), shown as reason codes per alert, next to the indicators that fired."),
+    ("Explainability", ("Exact contributions: weight x standardised value" if MDL.trees is None else "SHAP values from shap.TreeExplainer")
+     + " (log-odds), shown per alert next to the red flags that fired."),
     ("Monitoring", "Daily score PSI and feature PSI vs validation; daily precision and recall; alert volume against budget."),
     ("Known shortcut", f"{100 * ach_share:.0f}% of test-period laundering is paid by ACH, so payment format is the top feature. That is a quirk of the simulator; on real data a feature this strong would be challenged before approval."),
-    ("Limitations", "Synthetic data; transfer-level not customer-level; graph features use the training window only; labels are perfect here but not in real life."),
+    ("Limitations", "Synthetic data; transfer-level not customer-level; graph features use the training window only; labels are perfect here but not in real life. Day of week left out: only 4 training days."),
     ("Data SHA-256", DATA_SHA[:16] + "…"),
     ("Model SHA-256", model_sha[:16] + "…"),
     ("Code SHA-256", CODE_SHA[:16] + "…"),
-    ("Environment", f"Python {platform.python_version()}, LightGBM {lgb.__version__}, scikit-learn {sklearn.__version__}, pandas {pd.__version__}"),
+    ("Environment", ENV),
     ("Trained (UTC)", GENERATED),
     ("Decision", f"{decision}. {why}"),
     ("Change log", " | ".join(f"{r['version']} ({r['run_id']}): {r['change']}, {r['decision'].lower()}" for r in all_runs)),
@@ -1016,7 +1090,8 @@ L = [f"# Validation report: {RUN_ID}", "",
      f"- Why: {CFG['reason']}",
      f"- Decision: **{decision}**. {why}",
      f"- Generated {GENERATED}. Code {CODE_SHA[:16]}, data {DATA_SHA[:16]}, model {model_sha[:16]}.",
-     f"- Environment: Python {platform.python_version()}, LightGBM {lgb.__version__}, scikit-learn {sklearn.__version__}, pandas {pd.__version__}.",
+     f"- Model: {MDL.name}" + (f", {MDL.trees} trees." if MDL.trees else "."),
+     f"- Environment: {ENV}.",
      "", "## Data", "",
      f"- Burn-in {burn_days[0]}; train {days[BURN_IN]} to {days[-N_TEST - N_VALID - 1]} ({int(tr.sum()):,} rows); "
      f"validation {valid_days[0]} to {valid_days[-1]} ({int(va.sum()):,}); test {test_days[0]} to {test_days[-1]} ({int(te.sum()):,}).",

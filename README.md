@@ -1,14 +1,15 @@
 # aml-monitoring-dashboard
 
-A transaction-monitoring dashboard for anti-money laundering. A LightGBM model with velocity and graph features is
-compared against a rules engine, with SHAP explanations and model monitoring. The app is Streamlit + Plotly; the data
+A transaction-monitoring dashboard for anti-money laundering. A scikit-learn model (logistic regression, then
+gradient boosting) on velocity and graph features is compared against a rules engine, with SHAP explanations,
+monitoring, and a documented decision for every version. The app is Streamlit + Plotly; the data
 is IBM's synthetic AML transactions (HI-Small, 5.08M transfers).
 
 ## Pages
 
 - **Overview**: alerts / day, detection rate, false positive rate, PR-AUC; detection by budget (the control);
   alert outcomes; top drivers; status.
-- **Model**: how it works (ledger → features → LightGBM → score → threshold → explain → monitor → document);
+- **Model**: how it works (ledger → features → model → score → threshold → explain → monitor → document);
   SHAP feature importance and summary; what the graph features add.
 - **Alerts**: the alert queue; grounds for suspicion for the selected alert (red flags that fired, typologies it
   matches); its SHAP breakdown.
@@ -25,16 +26,17 @@ The sidebar sets the daily alert budget; every page follows it.
 appends a line to the run log and writes `reports/<run>.md`. The run is adopted only if validation PR-AUC doesn't fall
 by more than 0.01 and feature drift doesn't get worse; test results are evidence, never used to choose.
 
-- v1.0: baseline.
-- v1.1: "to date" counts replaced by 72-hour windows (v1.0 breached the feature PSI limit).
-- v1.2: day of week removed (only 4 training days; Thursday never appears in training).
+- v1.0: logistic regression, the simplest transparent baseline.
+- v1.1: gradient boosting (scikit-learn), adopted only if it gains 0.02+ validation PR-AUC.
+- v1.2: "to date" counts replaced by 72-hour windows (feature PSI breach).
 
 ## Results
 
 Split by day: 09-01 is history only, 09-02 to 09-05 train, 09-06 to 09-07 validation (early stopping and
 thresholds), 09-08 to 09-10 test (1,345,565 transfers, 1,495 laundering). Every feature uses only earlier data.
 
-At 300 alerts a day, the budget picked on validation:
+At 300 alerts a day, the budget picked on validation (earlier LightGBM run; the Versions tab has the current
+numbers):
 
 - Model: 328 alerts a day on test, 43.7% of laundering caught, 66.5% of alerts are laundering. PR-AUC 0.497
   (0.491 on validation).
@@ -73,7 +75,7 @@ cp results/dashboard/*.json data/ && cp results/reports/*.md reports/
 
 - `app.py`: the dashboard
 - `data/`: the pipeline's outputs (one JSON per dataset, `{rows, meta}`)
-- `pipeline/pipeline.py`: features, indicators, rules engine, LightGBM, thresholds, SHAP, drift, validation tests,
+- `pipeline/pipeline.py`: features, indicators, rules engine, model (sklearn), thresholds, SHAP, drift, validation tests,
   run log, model card, report
 - `reports/`: one validation report per run
 - `tests/test_app.py`: Streamlit AppTest smoke test
