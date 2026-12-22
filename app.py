@@ -698,12 +698,52 @@ with tabs[4]:
                     f"<div class='n'>{escape(rr['version'])} · <span style='color:{colour}'>{escape(rr['decision'])}</span></div>"
                     f"<div class='note'><b>Change</b> {escape(rr['change'])}<br><b>Why</b> {escape(rr['reason'])}"
                     f"<br><b>Decision</b> {escape(rr['decision_note'])}</div></div>", unsafe_allow_html=True)
+                pos = list(runs.run_id).index(rid)
+                earlier = runs.iloc[:pos]
+                earlier = earlier[earlier.decision == "Adopted"]
+                pv = earlier.iloc[-1] if len(earlier) else None
+                changes = []
+                if pv is None:
+                    changes.append(("Baseline", f"{rr.get('model', '')}, {len(rr.get('feature_list') or [])} features"))
+                else:
+                    if rr.get("model") != pv.get("model"):
+                        changes.append(("Model", f"{pv.get('model')} → {rr.get('model')}"))
+                    else:
+                        p0, p1 = pv.get("params") or {}, rr.get("params") or {}
+                        for k in sorted(set(p0) | set(p1)):
+                            if p0.get(k) != p1.get(k):
+                                changes.append(("Parameter", f"{k} {p0.get(k, '—')} → {p1.get(k, '—')}"))
+                    f0, f1 = set(pv.get("feature_list") or []), set(rr.get("feature_list") or [])
+                    if f1 - f0:
+                        changes.append(("Added", ", ".join(FEATURE_NAMES.get(f, f) for f in sorted(f1 - f0))))
+                    if f0 - f1:
+                        changes.append(("Removed", ", ".join(FEATURE_NAMES.get(f, f) for f in sorted(f0 - f1))))
+                if changes:
+                    st.markdown("**What changed**" + (f" vs {pv['version']}" if pv is not None else ""))
+                    st.markdown("<ul class='fc-grounds'>" + "".join(
+                        f"<li><span class='i'>{escape(k)}</span>{escape(str(v))}</li>" for k, v in changes) + "</ul>",
+                        unsafe_allow_html=True)
                 tl = rr.get("tests")
                 if isinstance(tl, list) and tl:
                     items = [dict(check=t["test"], value=t["result"], ref="", status="ok" if t["status"] == "pass" else "breach",
                                   note="") for t in tl]
                     st.markdown(f"<div class='fc-grid fc-checks'>{check_cards(items, with_ref=False)}</div>", unsafe_allow_html=True)
             with r:
+                srch = rr.get("search")
+                if isinstance(srch, list) and srch:
+                    d = pd.DataFrame(srch)
+                    d["setting"] = [f"lr {a:g} · {b} leaves · min {c}" for a, b, c in
+                                    zip(d.learning_rate, d.max_leaf_nodes, d.min_samples_leaf)]
+                    st.markdown("**Parameter search** (validation PR-AUC)")
+                    fig = go.Figure(go.Bar(
+                        y=d.setting, x=d.valid_pr_auc, orientation="h",
+                        marker_color=[MODEL if c_ else MODEL_PALE for c_ in d.chosen],
+                        text=[f"{v:.3f}" + (" chosen" if c_ else "") for v, c_ in zip(d.valid_pr_auc, d.chosen)],
+                        textposition="outside", cliponaxis=False, customdata=d.trees,
+                        hovertemplate="%{y}<br>%{x:.3f} with %{customdata} trees<extra></extra>"))
+                    fig.update_yaxes(autorange="reversed", showgrid=False)
+                    fig.update_xaxes(range=[0, d.valid_pr_auc.max() * 1.3], showticklabels=False)
+                    show(style(fig, 230, legend=False), f"ver_search_{rid}")
                 path = REPORTS / f"{rid}.md"
                 if path.exists():
                     text = path.read_text()

@@ -32,19 +32,32 @@ from sklearn.preprocessing import StandardScaler
 DAY, HOUR = 86400, 3600
 
 # Each version is one documented change on top of the previous one.
+BASE_PARAMS = dict(learning_rate=0.05, max_leaf_nodes=63, min_samples_leaf=200, l2_regularization=1.0)
+GRID = [  # v1.2 search, on the validation days; the first point is the current setting
+    BASE_PARAMS,
+    dict(learning_rate=0.1, max_leaf_nodes=31, min_samples_leaf=100, l2_regularization=1.0),
+    dict(learning_rate=0.1, max_leaf_nodes=127, min_samples_leaf=200, l2_regularization=1.0),
+    dict(learning_rate=0.1, max_leaf_nodes=127, min_samples_leaf=1000, l2_regularization=1.0),
+    dict(learning_rate=0.1, max_leaf_nodes=255, min_samples_leaf=500, l2_regularization=1.0),
+]
+# One model, changed one thing at a time. Each version's rule: how much validation PR-AUC it must gain (or may lose).
 VERSIONS = {
-    "v1.0": dict(model="logreg", window=None, change="Baseline: logistic regression",
-                 reason="Start with the simplest transparent model: one weight per feature."),
-    "v1.1": dict(model="gboost", window=None, min_gain=0.02, change="Gradient boosting instead of logistic regression",
-                 reason="Red flags matter in combination (a new payee right after receiving money); "
-                        "a linear model can't combine them. A more complex model must gain 0.02+ PR-AUC on validation."),
-    "v1.2": dict(model="gboost", window=3 * DAY, change="'To date' counts replaced by 72-hour windows",
-                 reason="Feature PSI breach: cumulative counts grow with time by construction."),
+    "v1.0": dict(model="gboost", window=None, params=BASE_PARAMS, change="Baseline: gradient boosting",
+                 reason="Gradient boosting on transaction, velocity and graph features, with starting settings."),
+    "v1.1": dict(model="gboost", window=3 * DAY, params=BASE_PARAMS, min_gain=-0.01,
+                 change="Features: 'to date' counts replaced by 72-hour windows",
+                 reason="v1.0 breached the feature PSI limit: cumulative counts grow with time by construction."),
+    "v1.2": dict(model="gboost", window=3 * DAY, params="search", min_gain=0.0,
+                 change="Parameters: tree size and learning rate tuned on validation",
+                 reason="The starting settings were never tuned; a small grid on the validation days checks them."),
+    "v1.3": dict(model="logreg", window=3 * DAY, params=None, min_gain=-0.01,
+                 change="Model: logistic regression instead of gradient boosting",
+                 reason="A simpler, fully linear model is preferred if it is nearly as good (within 0.01 PR-AUC)."),
 }
 # Day of week is never used: only 4 training days, and Thursday appears in test but never in training.
 DROP = ["dow"]
 ap_ = argparse.ArgumentParser()
-ap_.add_argument("--version", default="v1.2", choices=list(VERSIONS))
+ap_.add_argument("--version", default="v1.3", choices=list(VERSIONS))
 ARGS = ap_.parse_args()
 VERSION = ARGS.version
 CFG = VERSIONS[VERSION]
@@ -492,6 +505,8 @@ class LogReg:
         self.cmap = np.array(cmap)
         self.m = LogisticRegression(max_iter=1000).fit(self.X[tr], yy[tr])
         self.trees = None
+        self.params = {"C": 1.0, "max_iter": 1000}
+        self.search = None
 
     def proba(self, rows=slice(None)):
         return self.m.predict_proba(self.X[rows])[:, 1]
@@ -509,11 +524,11 @@ class LogReg:
 class GBoost:
     """sklearn HistGradientBoosting; tree count picked on the validation days; SHAP from shap.TreeExplainer."""
     name = "Gradient boosting"
-    PRM = dict(learning_rate=0.05, max_leaf_nodes=63, min_samples_leaf=200, l2_regularization=1.0,
-               early_stopping=False, random_state=SEED)
 
-    def __init__(self, cols, yy, n_iter=None):
+    def __init__(self, cols, yy, params=None, n_iter=None):
         self.cols = list(cols)
+        self.params = dict(BASE_PARAMS if params is None else params)
+        self.search = None
         X = np.empty((n, len(cols)), dtype=np.float32)
         for j, c in enumerate(cols):
             if c in CAT:
@@ -524,17 +539,42 @@ class GBoost:
             X[:, j] = v
         self.X = X
         if n_iter is None:
-            m = HistGradientBoostingClassifier(**dict(self.PRM, max_iter=600)).fit(X[tr], yy[tr])
-            best, best_ap = 10, -1.0
-            for i, pp in enumerate(m.staged_predict_proba(X[va])):
-                if (i + 1) % 10 == 0:
-                    a = average_precision_score(y[va], pp[:, 1])
-                    if a > best_ap:
-                        best, best_ap = i + 1, a
-            n_iter = best
+            n_iter, best_ap = self.pick_trees(self.params, yy)
             log("trees chosen on validation", n_iter, "PR-AUC", round(best_ap, 4))
-        self.m = HistGradientBoostingClassifier(**dict(self.PRM, max_iter=n_iter)).fit(X[tr], yy[tr])
+        self.m = HistGradientBoostingClassifier(**self.params, max_iter=n_iter, early_stopping=False,
+                                                random_state=SEED).fit(X[tr], yy[tr])
         self.trees = int(self.m.n_iter_)
+
+    def pick_trees(self, prm, yy):
+        cap = 600 if prm["learning_rate"] <= 0.05 else 300
+        m = HistGradientBoostingClassifier(**prm, max_iter=cap, early_stopping=False, random_state=SEED).fit(self.X[tr], yy[tr])
+        best, best_ap = 10, -1.0
+        for i, pp in enumerate(m.staged_predict_proba(self.X[va])):
+            if (i + 1) % 10 == 0:
+                a = average_precision_score(y[va], pp[:, 1])
+                if a > best_ap:
+                    best, best_ap = i + 1, a
+        return best, best_ap
+
+    @classmethod
+    def tuned(cls, cols, yy, grid):
+        """Fit each grid point, keep the best validation PR-AUC, and record the search."""
+        tmp = cls(cols, yy, params=grid[0])
+        rows = [dict(grid[0], trees=tmp.trees, valid_pr_auc=average_precision_score(y[va], tmp.proba(va)))]
+        for g in grid[1:]:
+            k, a = tmp.pick_trees(g, yy)
+            rows.append(dict(g, trees=k, valid_pr_auc=a))
+            log("grid", g, "trees", k, "PR-AUC", round(a, 4))
+        best = max(range(len(rows)), key=lambda i: rows[i]["valid_pr_auc"])
+        for i, r in enumerate(rows):
+            r["chosen"] = i == best
+        if best == 0:
+            out = tmp
+        else:
+            del tmp
+            out = cls(cols, yy, params=grid[best], n_iter=rows[best]["trees"])
+        out.search = rows
+        return out
 
     def proba(self, rows=slice(None)):
         return self.m.predict_proba(self.X[rows])[:, 1]
@@ -557,7 +597,12 @@ class GBoost:
 
 MODEL_CLASS = {"logreg": LogReg, "gboost": GBoost}[CFG["model"]]
 log("training", MODEL_CLASS.name, int(tr.sum()), "rows, positives", int(y[tr].sum()))
-MDL = MODEL_CLASS(FEATURES, y)
+if CFG["model"] == "logreg":
+    MDL = LogReg(FEATURES, y)
+elif CFG["params"] == "search":
+    MDL = GBoost.tuned(FEATURES, y, GRID)
+else:
+    MDL = GBoost(FEATURES, y, params=CFG["params"])
 best_iter = MDL.trees
 model_path = OUT / "model.pkl"
 model_path.write_bytes(MDL.dump())
@@ -933,7 +978,7 @@ rng_v = np.random.default_rng(SEED + 1)
 
 
 def fit_eval(cols, ytr=None):
-    kw = {} if MODEL_CLASS is LogReg else {"n_iter": max(int(best_iter), 10)}
+    kw = {} if MODEL_CLASS is LogReg else {"params": MDL.params, "n_iter": max(int(best_iter), 10)}
     mm = MODEL_CLASS(cols, y if ytr is None else ytr, **kw)
     out = average_precision_score(y[va], mm.proba(va)), average_precision_score(y[te], mm.proba(te))
     del mm
@@ -1016,7 +1061,7 @@ prev_runs = [json.loads(l) for l in open(log_path) if l.strip()] if log_path.exi
 prev = [r for r in prev_runs if r["decision"] == "Adopted" and r["data_sha"] == DATA_SHA[:16]]
 entry = {"run_id": RUN_ID, "version": VERSION, "generated": GENERATED, "change": CFG["change"], "reason": CFG["reason"],
          "code_sha": CODE_SHA[:16], "data_sha": DATA_SHA[:16], "model_sha": model_sha[:16], "features": len(FEATURES),
-         "model": MDL.name, "trees": best_iter, "valid_pr_auc": full_va, "test_pr_auc": full_te, "detection": op_m["recall"],
+         "model": MDL.name, "params": MDL.params, "feature_list": FEATURES, "search": MDL.search, "trees": best_iter, "valid_pr_auc": full_va, "test_pr_auc": full_te, "detection": op_m["recall"],
          "precision": op_m["precision"], "alerts_per_day": op_m["alerts"] / days_te, "max_feature_psi": psi_max,
          "max_feature_psi_name": psi_feat, "tests_passed": n_pass, "tests_total": len(tests),
          "tests": [{k: t_[k] for k in ("test", "status", "result")} for t_ in tests]}
@@ -1058,6 +1103,7 @@ card = [
     ("Features", f"{len(FEATURES)}: transaction, velocity (1h / 24h / {'to date' if W is None else '72h'}), and graph (counterparties, pass-through, first-time pair, PageRank on the graph before validation). All use only earlier data."),
     ("Indicators", f"{len(INDICATORS)} red flags mapped from typologies to ledger fields; used for analysis and grounds for suspicion, not as model inputs."),
     ("Model type", MDL.name),
+    ("Parameters", ", ".join(f"{k} {v:g}" for k, v in MDL.params.items())),
     ("Algorithm", "scikit-learn LogisticRegression on standardised, signed-log features" if MDL.trees is None else
      f"scikit-learn HistGradientBoostingClassifier, {MDL.trees} trees (count chosen on validation PR-AUC)."),
     ("Champion", f"A {len(RULES)}-scenario rules engine ({', '.join(r[0].lower() for r in RULES)}), thresholds tuned on the training days, alerts ranked by the best tripped rule's training precision."),
@@ -1090,7 +1136,8 @@ L = [f"# Validation report: {RUN_ID}", "",
      f"- Why: {CFG['reason']}",
      f"- Decision: **{decision}**. {why}",
      f"- Generated {GENERATED}. Code {CODE_SHA[:16]}, data {DATA_SHA[:16]}, model {model_sha[:16]}.",
-     f"- Model: {MDL.name}" + (f", {MDL.trees} trees." if MDL.trees else "."),
+     f"- Model: {MDL.name}" + (f", {MDL.trees} trees" if MDL.trees else "") + ". Parameters: "
+     + ", ".join(f"{k} {v:g}" for k, v in MDL.params.items()) + ".",
      f"- Environment: {ENV}.",
      "", "## Data", "",
      f"- Burn-in {burn_days[0]}; train {days[BURN_IN]} to {days[-N_TEST - N_VALID - 1]} ({int(tr.sum()):,} rows); "
@@ -1105,6 +1152,10 @@ L += ["", "## Thresholds", "",
       f"- Model: {DEFAULT_BUDGET} alerts a day, the budget with the best validation F1 ({f1_va[DEFAULT_BUDGET]:.3f}). "
       f"Score threshold {thr_m:.4f}, fixed on validation and applied to test unchanged."]
 L += [f"- Rule {r[0]}: {r[1]}; training precision {pc(r[4])} on {r[5]:,} hits." for r in RULES]
+if MDL.search:
+    L += ["", "## Parameter search (validation PR-AUC)", ""]
+    L += [f"- {'CHOSEN ' if r['chosen'] else ''}learning_rate {r['learning_rate']:g}, max_leaf_nodes {r['max_leaf_nodes']}, "
+          f"min_samples_leaf {r['min_samples_leaf']}, {r['trees']} trees: {r['valid_pr_auc']:.3f}" for r in MDL.search]
 L += ["", "## Test results", ""]
 L += [f"- {t_['status'].upper()}: {t_['test']}. {t_['result']}. Criterion: {t_['criterion']}." for t_ in tests]
 L += ["", "## PR-AUC by variant (validation / test)", ""]

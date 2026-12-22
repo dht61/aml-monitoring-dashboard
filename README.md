@@ -1,7 +1,7 @@
 # aml-monitoring-dashboard
 
-A transaction-monitoring dashboard for anti-money laundering. A scikit-learn model (logistic regression, then
-gradient boosting) on velocity and graph features is compared against a rules engine, with SHAP explanations,
+A transaction-monitoring dashboard for anti-money laundering. A scikit-learn gradient-boosting model on
+velocity and graph features is compared against a rules engine, with SHAP explanations,
 monitoring, and a documented decision for every version. The app is Streamlit + Plotly; the data
 is IBM's synthetic AML transactions (HI-Small, 5.08M transfers).
 
@@ -26,9 +26,12 @@ The sidebar sets the daily alert budget; every page follows it.
 appends a line to the run log and writes `reports/<run>.md`. The run is adopted only if validation PR-AUC doesn't fall
 by more than 0.01 and feature drift doesn't get worse; test results are evidence, never used to choose.
 
-- v1.0: logistic regression, the simplest transparent baseline.
-- v1.1: gradient boosting (scikit-learn), adopted only if it gains 0.02+ validation PR-AUC.
-- v1.2: "to date" counts replaced by 72-hour windows (feature PSI breach).
+One model (scikit-learn gradient boosting), changed one thing at a time:
+
+- v1.0: baseline, starting settings.
+- v1.1 (features): "to date" counts replaced by 72-hour windows, after a feature PSI breach.
+- v1.2 (parameters): tree size and learning rate tuned on a small grid on the validation days.
+- v1.3 (model): logistic regression instead, kept only if within 0.01 validation PR-AUC (simpler is preferred).
 
 ## Results
 
@@ -67,7 +70,7 @@ Get `HI-Small_Trans.csv` and `HI-Small_Patterns.txt` from Kaggle
 
 ```bash
 pip install -r pipeline/requirements.txt
-for v in v1.0 v1.1 v1.2; do python pipeline/pipeline.py --version $v; done
+for v in v1.0 v1.1 v1.2 v1.3; do python pipeline/pipeline.py --version $v; done
 cp results/dashboard/*.json data/ && cp results/reports/*.md reports/
 ```
 
