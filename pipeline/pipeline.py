@@ -950,7 +950,8 @@ entry = {"run_id": RUN_ID, "version": VERSION, "generated": GENERATED, "change":
          "code_sha": CODE_SHA[:16], "data_sha": DATA_SHA[:16], "model_sha": model_sha[:16], "features": len(FEATURES),
          "trees": int(best_iter), "valid_pr_auc": full_va, "test_pr_auc": full_te, "detection": op_m["recall"],
          "precision": op_m["precision"], "alerts_per_day": op_m["alerts"] / days_te, "max_feature_psi": psi_max,
-         "max_feature_psi_name": psi_feat, "tests_passed": n_pass, "tests_total": len(tests)}
+         "max_feature_psi_name": psi_feat, "tests_passed": n_pass, "tests_total": len(tests),
+         "tests": [{k: t_[k] for k in ("test", "status", "result")} for t_ in tests]}
 # Decisions use validation results and unlabelled drift only; test results are evidence, not a selection tool.
 if not prev:
     decision, why = "Adopted", "First run on this data: baseline."

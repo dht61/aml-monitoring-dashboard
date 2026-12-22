@@ -6,25 +6,15 @@ is IBM's synthetic AML transactions (HI-Small, 5.08M transfers).
 
 ## Pages
 
-The tabs follow the model lifecycle: typology, indicator, data, feature, model, threshold, test, explain, monitor,
-document.
-
-- **Overview**: alerts / day, detection rate, false positive rate, PR-AUC; detection by budget; alert outcomes;
-  top drivers; status (failed tests and monitoring flags).
-- **Workflow**: the lifecycle steps, the data split by day, and the decision trail across runs.
-- **Indicators**: typology → red-flag indicator → ledger field (Sankey); each indicator's lift; which flags each
-  typology actually trips; the night-time check; how the laundering rate climbs as flags combine; each flag's weight
-  in the model.
-- **Thresholds**: why 300 alerts a day (validation F1); precision by budget; the parameter sweep behind every rule;
-  rule performance.
-- **Validation**: a pass / fail test register (out-of-time, benchmark, seeds, shuffled labels, ablations,
-  calibration, stability, typology coverage, capacity); PR-AUC by variant; validation vs test; PR curve; daily
-  performance; calibration; detection by typology and payment type.
-- **Explainability**: SHAP feature importance and summary.
-- **Alert review**: the alert queue; grounds for suspicion for the selected alert (flags that fired, typologies it
+- **Overview**: alerts / day, detection rate, false positive rate, PR-AUC; detection by budget (the control);
+  alert outcomes; top drivers; status.
+- **Model**: how it works (ledger → features → LightGBM → score → threshold → explain → monitor → document);
+  SHAP feature importance and summary; what the graph features add.
+- **Alerts**: the alert queue; grounds for suspicion for the selected alert (red flags that fired, typologies it
   matches); its SHAP breakdown.
-- **Monitoring**: health checks with warn / breach limits, alert volume, score and feature stability (PSI).
-- **Run log**: every pipeline run with its change, reason, results and adopt / reject decision; the validation
+- **Control**: health checks with warn / breach limits; why 300 alerts a day; alert volume; score and feature
+  stability (PSI).
+- **Versions**: every version with its change, reason, results, tests and adopt / reject decision; the validation
   report each run writes.
 
 The sidebar sets the daily alert budget; every page follows it.
