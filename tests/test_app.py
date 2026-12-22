@@ -27,7 +27,11 @@ def test_app_runs_and_reacts():
     options = at.selectbox(key="alert").options
     at.selectbox(key="alert").set_value("A-002").run()
     assert not at.exception, at.exception
-    print("alerts:", len(options), "tabs:", [t.label for t in at.tabs])
+    tabs = [t.label for t in at.tabs]
+    assert tabs[:7] == ["Overview", "Workflow", "Indicators", "Thresholds", "Validation", "Explainability", "Alert review"], tabs
+    assert tabs[7].startswith("Monitoring") and tabs[8] == "Run log", tabs
+    pending = [i.value for i in at.info]
+    print("alerts:", len(options), "tabs:", tabs, "pending panels:", len(pending))
 
 
 if __name__ == "__main__":

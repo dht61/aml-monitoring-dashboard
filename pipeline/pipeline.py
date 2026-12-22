@@ -3,13 +3,18 @@
 Builds time-aware velocity and graph features, trains LightGBM on the early days, picks
 thresholds on the next 2 days, evaluates on the last 3 full days, compares against a rules
 engine tuned on the training days, and writes the dashboard datasets as JSON ({rows, meta}).
+Each run also scores red-flag indicators, runs a validation test suite, appends to the run
+log, writes a validation report, and is adopted or rejected against the last adopted run.
+
+    python pipeline/pipeline.py --version v1.2
 """
+import argparse
 import hashlib
 import json
 import math
 import os
 import re
-import sys
+import shutil
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -20,16 +25,35 @@ import scipy.sparse as sp
 import lightgbm as lgb
 from sklearn.metrics import average_precision_score, roc_auc_score, precision_recall_curve
 
+DAY, HOUR = 86400, 3600
+
+# Each version is one documented change on top of the previous one.
+VERSIONS = {
+    "v1.0": dict(window=None, drop=[], change="Baseline", reason="First version."),
+    "v1.1": dict(window=3 * DAY, drop=[], change="'To date' counts replaced by 72-hour windows",
+                 reason="v1.0 breached the feature PSI limit: cumulative counts grow with time by construction."),
+    "v1.2": dict(window=3 * DAY, drop=["dow"], change="Day of week removed",
+                 reason="Only 4 training days, and Thursday appears in test but never in training, "
+                        "so a weekday effect can't be validated."),
+}
+ap_ = argparse.ArgumentParser()
+ap_.add_argument("--version", default="v1.2", choices=list(VERSIONS))
+ARGS = ap_.parse_args()
+VERSION = ARGS.version
+CFG = VERSIONS[VERSION]
+
 ROOT = Path(__file__).resolve().parents[1]
-RAW = ROOT / "data" / "raw"
-OUT = ROOT / "results" / "dashboard"
+RAW = Path(os.environ.get("AML_RAW", ROOT / "data" / "raw"))
+RESULTS = ROOT / "results"
+GENERATED = datetime.now(timezone.utc).isoformat(timespec="seconds")
+RUN_ID = f"{VERSION}-{datetime.now(timezone.utc):%Y%m%d-%H%M}"
+OUT = RESULTS / "runs" / RUN_ID
 OUT.mkdir(parents=True, exist_ok=True)
 CODE = Path(__file__).read_text()
+CODE_SHA = hashlib.sha256(CODE.encode()).hexdigest()
 NCPU = int(os.environ.get("SLURM_CPUS_PER_TASK", "8"))
 SEED = 0
 BIG = np.int64(10**8)          # separates accounts in a sorted (account, time) key
-DAY, HOUR = 86400, 3600
-GENERATED = datetime.now(timezone.utc).isoformat(timespec="seconds")
 np.random.seed(SEED)
 
 
@@ -68,7 +92,8 @@ def clean(o):
 
 def write_dataset(name, rows, note):
     meta = [
-        {"label": "pipeline.py", "value": CODE, "type": "code", "lang": "python"},
+        {"label": "Run", "value": RUN_ID},
+        {"label": "Code SHA-256", "value": CODE_SHA[:16]},
         {"label": "Input", "value": "IBM Transactions for Anti Money Laundering (Kaggle: ealtman2019), HI-Small_Trans.csv + HI-Small_Patterns.txt"},
         {"label": "What this is", "value": note},
         {"label": "Generated (UTC)", "value": GENERATED},
@@ -165,6 +190,9 @@ t = ((df["ts"] - t0).dt.total_seconds()).astype(np.int64).to_numpy()
 n = len(df)
 log("split", {s: int((split == s).sum()) for s in ["burnin", "train", "valid", "test"]},
     "dates", df.groupby("split")["date"].agg(["min", "max"]).to_dict())
+ROLE = {"burnin": "Burn-in", "train": "Train", "valid": "Validation", "test": "Test"}
+write_dataset("days", [{"date": d, "role": ROLE[g["split"].iloc[0]], "transactions": len(g), "laundering": int(g["y"].sum())}
+                       for d, g in df.groupby("date")], "Transactions and laundering per day, with each day's role in the split.")
 
 # --- accounts
 s_key = df["from_bank"] + "_" + df["from_acct"]
@@ -233,35 +261,38 @@ F["self_transfer"] = (S == R).astype(int)
 F["hour"] = df["ts"].dt.hour.to_numpy()
 F["dow"] = df["ts"].dt.day_of_week.to_numpy()
 
+# v1.0 counts everything "to date"; from v1.1 those counts use a fixed window instead.
+W = CFG["window"]
+SUF = "sofar" if W is None else f"{W // HOUR}h"
 # sender: outgoing (own role) and incoming history
 F["s_out_1h"] = count_events(S, t, S, t, HOUR)
 F["s_out_24h"] = count_events(S, t, S, t, DAY)
-F["s_out_sofar"] = count_events(S, t, S, t)
+F[f"s_out_{SUF}"] = count_events(S, t, S, t, W)
 F["s_in_24h"] = count_events(R, t, S, t, DAY)
-F["s_in_sofar"] = count_events(R, t, S, t)
+F[f"s_in_{SUF}"] = count_events(R, t, S, t, W)
 F["s_sum_out_24h_log"] = np.log10(sum_events(S, t, amt_usd, S, t, DAY) + 1.0)
 F["s_secs_since_prev_out"] = secs_since_last(S, t, S, t)
-s_mean = sum_events(S, t, log_amt, S, t) / np.maximum(F["s_out_sofar"].to_numpy(), 1)
-F["s_amt_vs_usual"] = np.where(F["s_out_sofar"].to_numpy() > 0, log_amt - s_mean, np.nan)
+s_mean = sum_events(S, t, log_amt, S, t, W) / np.maximum(F[f"s_out_{SUF}"].to_numpy(), 1)
+F["s_amt_vs_usual"] = np.where(F[f"s_out_{SUF}"].to_numpy() > 0, log_amt - s_mean, np.nan)
 # receiver: incoming (own role) and outgoing history
 F["r_in_1h"] = count_events(R, t, R, t, HOUR)
 F["r_in_24h"] = count_events(R, t, R, t, DAY)
-F["r_in_sofar"] = count_events(R, t, R, t)
+F[f"r_in_{SUF}"] = count_events(R, t, R, t, W)
 F["r_out_24h"] = count_events(S, t, R, t, DAY)
-F["r_out_sofar"] = count_events(S, t, R, t)
+F[f"r_out_{SUF}"] = count_events(S, t, R, t, W)
 F["r_sum_in_24h_log"] = np.log10(sum_events(R, t, amt_usd, R, t, DAY) + 1.0)
 F["r_secs_since_prev_in"] = secs_since_last(R, t, R, t)
-# graph: distinct counterparties so far, first-time pair, pass-through
+# graph: counterparties, first-time pair, pass-through
 pair = S * NACC + R
 first = ~pd.Series(pair).duplicated().to_numpy()
 F["first_pair"] = first.astype(int)
-F["s_distinct_payees"] = count_events(S[first], t[first], S, t)
-F["r_distinct_payers"] = count_events(R[first], t[first], R, t)
+F["s_distinct_payees" if W is None else f"s_new_payees_{SUF}"] = count_events(S[first], t[first], S, t, W)
+F["r_distinct_payers" if W is None else f"r_new_payers_{SUF}"] = count_events(R[first], t[first], R, t, W)
 F["s_new_payees_24h"] = count_events(S[first], t[first], S, t, DAY)
 F["r_new_payers_24h"] = count_events(R[first], t[first], R, t, DAY)
 F["s_secs_since_prev_in"] = secs_since_last(R, t, S, t)
-F["s_pass_ratio"] = F["s_out_sofar"] / (F["s_in_sofar"] + 1.0)
-F["r_pass_ratio"] = F["r_out_sofar"] / (F["r_in_sofar"] + 1.0)
+F["s_pass_ratio"] = F[f"s_out_{SUF}"] / (F[f"s_in_{SUF}"] + 1.0)
+F["r_pass_ratio"] = F[f"r_out_{SUF}"] / (F[f"r_in_{SUF}"] + 1.0)
 
 # graph: PageRank on the training-period transfer graph (past only for valid/test)
 tr = split == "train"
@@ -292,8 +323,11 @@ F["r_pagerank"] = pr_log[R]
 CAT = ["fmt", "cur_paid", "cur_recv"]
 for c in CAT:
     F[c] = pd.Categorical(F[c], categories=sorted(F.loc[tr, c].unique()))
+hour_all, dow_all = F["hour"].to_numpy(), F["dow"].to_numpy()
+F = F.drop(columns=CFG["drop"])
 FEATURES = list(F.columns)
-log("n features", len(FEATURES))
+CALENDAR = {"hour", "dow"}
+log("version", VERSION, "n features", len(FEATURES))
 
 LABEL = {
     "log_amount_usd": "Amount (USD, log10)", "fmt": "Payment format", "cur_paid": "Payment currency",
@@ -312,10 +346,13 @@ LABEL = {
     "s_new_payees_24h": "Sender's new payees, last 24h", "r_new_payers_24h": "Receiver's new payers, last 24h",
     "s_secs_since_prev_in": "Time since sender last received money",
     "s_pagerank": "Sender network centrality (PageRank)", "r_pagerank": "Receiver network centrality (PageRank)",
+    "s_out_72h": "Sender payments, last 72h", "s_in_72h": "Sender received, last 72h",
+    "r_in_72h": "Receiver payments in, last 72h", "r_out_72h": "Receiver paid out, last 72h",
+    "s_new_payees_72h": "Sender's new payees, last 72h", "r_new_payers_72h": "Receiver's new payers, last 72h",
 }
 GROUP = {f: ("Graph" if f in {"first_pair", "s_distinct_payees", "r_distinct_payers", "s_pass_ratio", "r_pass_ratio",
-                              "s_new_payees_24h", "r_new_payers_24h", "s_secs_since_prev_in",
-                              "s_pagerank", "r_pagerank"}
+                              "s_new_payees_24h", "r_new_payers_24h", "s_new_payees_72h", "r_new_payers_72h",
+                              "s_secs_since_prev_in", "s_pagerank", "r_pagerank"}
              else "Velocity" if f.startswith(("s_", "r_")) else "Transaction") for f in FEATURES}
 
 
@@ -361,6 +398,7 @@ def reason(f, v, row):
             return f"{who} is on the edge of the payment network ({x:.1f}x average centrality)"
         return f"{who} is a hub in the payment network ({x:.1f}x average centrality)"
     if f == "hour": return f"Made at {int(v):02d}:00"
+    if f.endswith("_72h"): return f"{LABEL[f]}: {v:.0f}"
     return f"{LABEL.get(f, f)} = {v}"
 
 
@@ -389,13 +427,19 @@ RULE_FAMILIES = [
      lambda k: (Fv("cross_currency") == 1) & amt_cut(k), [0.5, 1, 2, 5, 10]),
 ]
 MIN_HITS = int(1e-4 * tr.sum())
-RULES, rule_train = [], []
+days_tr, days_va0 = df.loc[tr, "date"].nunique(), df.loc[va, "date"].nunique()
+RULES, rule_train, tune_rows = [], [], []
 for name, tmpl, typ, fn, grid in RULE_FAMILIES:
     best = None
     for k in grid:
         h = fn(k)
         nh = int(h[tr].sum())
         prec = y[tr & h].sum() / nh if nh else 0.0
+        nv = int(h[va].sum())
+        tune_rows.append({"rule": name, "k": float(k), "setting": tmpl.format(k=f"{k:g}"), "train_hits_per_day": nh / days_tr,
+                          "train_precision": prec if nh else None, "train_caught": int(y[tr & h].sum()),
+                          "valid_hits_per_day": nv / days_va0,
+                          "valid_precision": y[va & h].sum() / nv if nv else None, "eligible": nh >= MIN_HITS})
         if nh >= MIN_HITS and (best is None or prec > best[1]):
             best = (k, prec, nh, h)
     if best is None:  # nothing reaches the minimum: take the loosest setting
@@ -404,6 +448,9 @@ for name, tmpl, typ, fn, grid in RULE_FAMILIES:
         nh = int(h[tr].sum())
         best = (k, y[tr & h].sum() / nh if nh else 0.0, nh, h)
     k, prec, nh, h = best
+    for row in tune_rows:
+        if row["rule"] == name:
+            row["chosen"] = row["k"] == float(k)
     kk = f"{k:g}"
     RULES.append((name, tmpl.format(k=kk), typ, h, prec, nh))
     log("rule", name, "k =", kk, "train hits", nh, "train precision", round(prec, 4))
@@ -422,7 +469,7 @@ clf.fit(F[tr], y[tr], eval_set=[(F[va], y[va])],
         callbacks=[lgb.early_stopping(100, verbose=False), lgb.log_evaluation(100)])
 booster = clf.booster_
 best_iter = clf.best_iteration_
-model_path = ROOT / "results" / "model_v1.txt"
+model_path = OUT / "model.txt"
 booster.save_model(str(model_path), num_iteration=best_iter)
 model_sha = sha256_file(model_path)
 p = clf.predict_proba(F, num_iteration=best_iter)[:, 1]
@@ -546,6 +593,105 @@ for r in daily:
     r["score_psi_band"] = band(r["score_psi"])
 write_dataset("daily", daily, "Per validation and test day: volume, laundering, alerts, precision, recall, and drift (PSI) of the model score vs the validation period.")
 
+# ----------------------------------------------------------------------------- indicators: typology -> red flag -> ledger fields
+# Red flags from typology guidance, each written as a yes/no test on the ledger. Evidence is measured on the
+# training days (analysis) and checked again on the test days.
+NAMED = ["FAN-OUT", "FAN-IN", "GATHER-SCATTER", "SCATTER-GATHER", "STACK", "CYCLE", "BIPARTITE", "RANDOM"]
+s_out72 = count_events(S, t, S, t, 3 * DAY)
+s_in72 = count_events(R, t, S, t, 3 * DAY)
+s_cnt = count_events(S, t, S, t)
+s_avg = sum_events(S, t, log_amt, S, t) / np.maximum(s_cnt, 1)
+secs_in = np.nan_to_num(Fv("s_secs_since_prev_in"), nan=np.inf)
+secs_out = np.nan_to_num(Fv("s_secs_since_prev_out"), nan=0.0)
+r_pr = np.nan_to_num(pr_log[R], nan=-np.inf)
+big_amt = np.quantile(log_amt[tr], 0.99)
+INDICATORS = [  # name, test, ledger fields, flag, typologies it points to, model feature that carries it
+    ("Fan-out", "Sender paid 4+ new payees in the last 24h", ["Sender", "Receiver", "Timestamp"],
+     Fv("s_new_payees_24h") >= 4, ["FAN-OUT", "SCATTER-GATHER", "BIPARTITE"], "s_new_payees_24h"),
+    ("Fan-in", "Receiver paid by 4+ new payers in the last 24h", ["Sender", "Receiver", "Timestamp"],
+     Fv("r_new_payers_24h") >= 4, ["FAN-IN", "GATHER-SCATTER", "BIPARTITE"], "r_new_payers_24h"),
+    ("Rapid pass-through", "Sender received money in the last 24h", ["Sender", "Timestamp"],
+     secs_in <= DAY, ["STACK", "CYCLE", "SCATTER-GATHER", "GATHER-SCATTER", "RANDOM"], "s_secs_since_prev_in"),
+    ("Pass-through account", "Sender's 72h outflows within 0.5-2x inflows, 2+ each", ["Sender", "Timestamp"],
+     (s_in72 >= 2) & (s_out72 >= 2) & (s_out72 <= 2 * s_in72) & (2 * s_out72 >= s_in72), ["STACK", "CYCLE", "RANDOM"],
+     "s_pass_ratio"),
+    ("New payee", "First payment from sender to receiver", ["Sender", "Receiver"], first_v, NAMED, "first_pair"),
+    ("High velocity", "Sender made 5+ payments in the last hour", ["Sender", "Timestamp"],
+     Fv("s_out_1h") >= 5, ["FAN-OUT"], "s_out_1h"),
+    ("Network hub", "Receiver PageRank 10x average or more", ["Sender", "Receiver"],
+     r_pr >= 1, ["FAN-IN", "GATHER-SCATTER"], "r_pagerank"),
+    ("Night-time", "Made between 23:00 and 06:00", ["Timestamp"], (hour_all >= 23) | (hour_all < 6), [], "hour"),
+    ("Large amount", "Top 1% of amounts (USD)", ["Amount", "Currency"], log_amt >= big_amt, [], "log_amount_usd"),
+    ("Unusual for sender", "10x the sender's average payment, 3+ earlier payments", ["Amount", "Currency", "Sender"],
+     (s_cnt >= 3) & (log_amt - s_avg >= 1), [], "s_amt_vs_usual"),
+    ("Dormant reactivation", "Sender idle 3+ days before this payment", ["Sender", "Timestamp"],
+     secs_out >= 3 * DAY, [], "s_secs_since_prev_out"),
+    ("Cross-currency", "Paid and received currencies differ", ["Currency"], Fv("cross_currency") == 1, [], "cross_currency"),
+    ("Cross-bank", "Sender and receiver at different banks", ["Bank"], Fv("same_bank") == 0, [], "same_bank"),
+]
+IND = np.vstack([i[3] for i in INDICATORS]).T.astype(bool)
+IND_NAMES = [i[0] for i in INDICATORS]
+ind_rows = []
+for j, (name, logic, fields, hit, typs, feat) in enumerate(INDICATORS):
+    row = {"indicator": name, "logic": logic, "fields": ", ".join(fields), "typologies": ", ".join(typs) or "General",
+           "feature": feat if feat in FEATURES else None}
+    for sname, m in (("train", tr), ("test", te)):
+        h = hit & m
+        rate = y[h].mean() if h.sum() else None
+        row[f"{sname}_flag_rate"] = h.sum() / m.sum()
+        row[f"{sname}_rate"] = rate
+        row[f"{sname}_lift"] = rate / y[m].mean() if rate is not None else None
+        row[f"{sname}_recall"] = (h & (y == 1)).sum() / max((m & (y == 1)).sum(), 1)
+    ind_rows.append(row)
+write_dataset("indicators", ind_rows, "Red-flag indicators: the yes/no test on ledger fields, the typologies each points to, and how much more often laundering occurs when it fires (lift), on the training days and the test days.")
+
+lab_all = df["typology"].fillna("").to_numpy()
+ti_rows = []
+for ty in NAMED + ["UNATTRIBUTED", "Normal"]:
+    m = tr & (y == 0) if ty == "Normal" else tr & (y == 1) & (lab_all == ty)
+    if not m.sum():
+        continue
+    for j, ind in enumerate(INDICATORS):
+        ti_rows.append({"typology": ty, "indicator": ind[0], "share": IND[m, j].mean(), "n": int(m.sum()),
+                        "mapped": ty in ind[4]})
+write_dataset("typology_indicators", ti_rows, "Training days: for laundering in each typology (and normal traffic for reference), the share of transactions where each indicator fires. 'mapped' marks the indicators the typology is expected to trigger.")
+
+n_ind = IND.sum(axis=1)
+combo = []
+for c in range(7):
+    m = te & ((n_ind == c) if c < 6 else (n_ind >= 6))
+    combo.append({"indicators": str(c) if c < 6 else "6+", "transactions": int(m.sum()), "laundering": int(y[m].sum()),
+                  "rate": y[m].mean() if m.sum() else None, "model_alerted": (flag_m & m).sum() / m.sum() if m.sum() else None,
+                  "mean_score": p[m].mean() if m.sum() else None})
+write_dataset("indicator_combos", combo, "Test days: transactions grouped by how many indicators fire at once; laundering rate, share the model alerts at the default budget, and mean model score.")
+
+hourly = []
+for h_ in range(24):
+    m = tr & (hour_all == h_)
+    hourly.append({"hour": h_, "transactions": int(m.sum()), "laundering": int(y[m].sum()), "rate": y[m].mean() if m.sum() else None})
+write_dataset("hourly", hourly, "Training days: laundering rate by hour of day, the evidence behind the night-time indicator.")
+
+
+def ground_text(name, i):
+    if name == "Fan-out": return f"Sender paid {Fv('s_new_payees_24h')[i]:.0f} new payees in the 24h before"
+    if name == "Fan-in": return f"Receiver was paid by {Fv('r_new_payers_24h')[i]:.0f} new payers in the 24h before"
+    if name == "Rapid pass-through": return f"Sender received money {dur(secs_in[i])} before paying out"
+    if name == "Pass-through account": return f"Sender moved {s_out72[i]:.0f} payments out and {s_in72[i]:.0f} in over 72h"
+    if name == "New payee": return "First payment from this sender to this receiver"
+    if name == "High velocity": return f"Sender made {Fv('s_out_1h')[i]:.0f} payments in the hour before"
+    if name == "Network hub": return f"Receiver is a network hub ({10 ** r_pr[i]:.0f}x average PageRank)"
+    if name == "Night-time": return f"Made at {df.at[i, 'ts']:%H:%M}"
+    if name == "Large amount": return f"${amt_usd[i]:,.0f}, in the top 1% of amounts"
+    if name == "Unusual for sender": return f"{10 ** (log_amt[i] - s_avg[i]):.0f}x the sender's average payment"
+    if name == "Dormant reactivation": return f"Sender idle {dur(secs_out[i])} before this payment"
+    if name == "Cross-currency": return f"Paid in {df.at[i, 'cur_paid']}, received in {df.at[i, 'cur_recv']}"
+    if name == "Cross-bank": return "Sender and receiver at different banks"
+    return name
+
+
+TYP_SIGNS = {ty: {i[0] for i in INDICATORS if ty in i[4]} - {"New payee"} for ty in NAMED}
+day_scores = {d: np.sort(p[(df["date"] == d).to_numpy()]) for d in test_days}
+
 # ----------------------------------------------------------------------------- SHAP (LightGBM TreeSHAP via pred_contrib)
 log("shap")
 rng = np.random.default_rng(SEED)
@@ -583,6 +729,9 @@ contrib_q = booster.predict(F.iloc[queue_idx], num_iteration=best_iter, pred_con
 queue, local = [], []
 for n_, (ii, row_c) in enumerate(zip(queue_idx, contrib_q)):
     aid = f"A-{n_ + 1:03d}"
+    trig = [IND_NAMES[j] for j in np.where(IND[ii])[0]]
+    match = sorted(((ty, len(TYP_SIGNS[ty] & set(trig)) / len(TYP_SIGNS[ty])) for ty in NAMED if TYP_SIGNS[ty]),
+                   key=lambda z: -z[1])
     info = {"amount_usd": amt_usd[ii]}
     ph = row_c[:-1]
     top = np.argsort(-ph)
@@ -600,7 +749,10 @@ for n_, (ii, row_c) in enumerate(zip(queue_idx, contrib_q)):
                   "score": p[ii], "outcome": "Laundering" if y[ii] == 1 else "Not laundering",
                   "typology": (df.at[ii, "typology"] if isinstance(df.at[ii, "typology"], str) else "—"),
                   "reason_1": reasons[0] if len(reasons) > 0 else "", "reason_2": reasons[1] if len(reasons) > 1 else "",
-                  "reason_3": reasons[2] if len(reasons) > 2 else ""})
+                  "reason_3": reasons[2] if len(reasons) > 2 else "",
+                  "indicators": trig, "grounds": [ground_text(nm, ii) for nm in trig],
+                  "consistent_with": [ty for ty, sc in match[:2] if sc > 0],
+                  "top_pct": 1 - np.searchsorted(day_scores[df.at[ii, "date"]], p[ii], side="left") / len(day_scores[df.at[ii, "date"]])})
     base = float(row_c[-1])
     order_l = np.argsort(-np.abs(ph))[:8]
     rest = float(ph.sum() - ph[order_l].sum())
@@ -611,7 +763,7 @@ for n_, (ii, row_c) in enumerate(zip(queue_idx, contrib_q)):
                       "value": vtxt, "shap": float(ph[j]), "base_value": base, "score_logit": float(row_c.sum())})
     local.append({"alert_id": aid, "rank": 9, "feature": "other", "label": "All other features", "value": "",
                   "shap": rest, "base_value": base, "score_logit": float(row_c.sum())})
-write_dataset("alert_queue", queue, "A random 60 of the test-period alerts at the default budget, sorted by score, with the top 3 SHAP reasons in plain English. 'Outcome' is the synthetic ground truth.")
+write_dataset("alert_queue", queue, "A random 60 of the test-period alerts at the default budget, sorted by score, with the top 3 SHAP reasons, the red-flag indicators that fired (grounds for suspicion) and the typologies they match best. 'Outcome' is the synthetic ground truth.")
 write_dataset("shap_local", local, "Per alert in the queue: the 8 largest SHAP contributions (log-odds) plus 'all other features', for the waterfall.")
 
 # ----------------------------------------------------------------------------- typology coverage
@@ -646,7 +798,7 @@ write_dataset("segments", seg_rows, "Test-period performance by segment at the d
 
 # ----------------------------------------------------------------------------- feature drift
 drift = []
-num_top = [f for f in [FEATURES[j] for j in order] if f not in CAT][:6]
+num_top = [f for f in [FEATURES[j] for j in order] if f not in CAT and f not in CALENDAR][:6]
 for f in num_top:
     ref = F.loc[va, f].to_numpy(dtype=float)
     ref = ref[~np.isnan(ref)]
@@ -672,7 +824,9 @@ for k, (rname, desc, typ, hit, tprec, thits) in enumerate(RULES):
                       "status": status})
 write_dataset("rules", rule_rows, "The champion rules engine: each scenario's tuned threshold, training precision, and test-period hits, catches and precision with every rule switched on (no budget). Status: keep at 2%+ test precision, tune at 0.5-2%, else retire candidate (illustrative cut-offs).")
 
-# ----------------------------------------------------------------------------- data quality + model card
+write_dataset("rule_tuning", tune_rows, "Rule parameter analysis: for each rule and each candidate setting, hits a day and precision on the training days (where the setting is chosen) and the validation days. 'chosen' marks the tuned setting: best training precision with at least 0.01% of training transactions as hits.")
+
+# ----------------------------------------------------------------------------- data quality
 for sname, m in [("train", tr), ("valid", va), ("test", te)]:
     dq.append({"check": f"Laundering rate, {sname}", "value": f"{100 * y[m].mean():.3f}%", "status": "info"})
 unseen = np.isnan(F.loc[te, "r_pagerank"].to_numpy()).mean()
@@ -681,12 +835,146 @@ dq.append({"check": "Test receivers not seen in training (no network history)", 
 dq.append({"check": "Currencies converted to USD", "value": len(rate), "status": "pass"})
 write_dataset("data_quality", dq, "Data-quality checks run before modelling.")
 
+# ----------------------------------------------------------------------------- validation tests
+# Extra fits for the evidence: other seeds, ablations, a shuffled-label control, and a simple benchmark.
+rng_v = np.random.default_rng(SEED + 1)
+
+
+def fit_eval(cols, ytr=None, seed=SEED, n_est=3000):
+    c = lgb.LGBMClassifier(**dict(params, n_estimators=n_est, random_state=seed))
+    yy = y if ytr is None else ytr
+    c.fit(F.loc[tr, cols], yy[tr], eval_set=[(F.loc[va, cols], y[va])], callbacks=[lgb.early_stopping(100, verbose=False)])
+    sv = c.predict_proba(F.loc[va, cols], num_iteration=c.best_iteration_)[:, 1]
+    st_ = c.predict_proba(F.loc[te, cols], num_iteration=c.best_iteration_)[:, 1]
+    return average_precision_score(y[va], sv), average_precision_score(y[te], st_)
+
+
+variants = [{"variant": "Model, seed 0", "group": "Model", "valid": ap["model"]["valid"][0], "test": ap["model"]["test"][0]}]
+for sd in (1, 2):
+    log("validation fit: seed", sd)
+    v_, t_ = fit_eval(FEATURES, seed=sd)
+    variants.append({"variant": f"Model, seed {sd}", "group": "Model", "valid": v_, "test": t_})
+log("validation fit: no graph features")
+v_, t_ = fit_eval([f for f in FEATURES if GROUP[f] != "Graph"])
+variants.append({"variant": "Without graph features", "group": "Ablation", "valid": v_, "test": t_})
+log("validation fit: no payment type")
+v_, t_ = fit_eval([f for f in FEATURES if f != "fmt"])
+variants.append({"variant": "Without payment type", "group": "Ablation", "valid": v_, "test": t_})
+log("validation fit: shuffled labels")
+ysh = y.copy()
+ysh[tr] = rng_v.permutation(y[tr])
+v_, t_ = fit_eval(FEATURES, ytr=ysh, n_est=300)
+variants.append({"variant": "Shuffled labels", "group": "Control", "valid": v_, "test": t_})
+
+log("validation fit: logistic regression")
+from sklearn.linear_model import LogisticRegression
+from sklearn.preprocessing import StandardScaler
+num_cols = [f for f in FEATURES if f not in CAT]
+use = tr | va | te
+Xn = F.loc[use, num_cols].to_numpy(dtype=np.float64)
+Xn = np.sign(Xn) * np.log1p(np.abs(Xn))
+miss = np.isnan(Xn)
+tr_u, va_u, te_u = tr[use], va[use], te[use]
+Xn = np.where(miss, np.nan_to_num(np.nanmedian(Xn[tr_u], axis=0)), Xn)
+X_lr = np.hstack([Xn, miss[:, miss[tr_u].any(axis=0)], pd.get_dummies(F.loc[use, CAT]).to_numpy(dtype=np.float64)])
+del Xn, miss
+sc_ = StandardScaler().fit(X_lr[tr_u])
+X_lr = sc_.transform(X_lr)
+lr = LogisticRegression(max_iter=500).fit(X_lr[tr_u], y[use][tr_u])
+s_lr = lr.predict_proba(X_lr)[:, 1]
+variants.append({"variant": "Logistic regression", "group": "Benchmark",
+                 "valid": average_precision_score(y[use][va_u], s_lr[va_u]), "test": average_precision_score(y[use][te_u], s_lr[te_u])})
+del X_lr
+variants.append({"variant": "Rules engine", "group": "Incumbent", "valid": ap["rules"]["valid"][0], "test": ap["rules"]["test"][0]})
+variants.append({"variant": "Random", "group": "Control", "valid": y[va].mean(), "test": y[te].mean()})
+write_dataset("validation_variants", variants, "PR-AUC on validation and test for the model (3 seeds), two ablations, a shuffled-label control, a logistic-regression benchmark, the rules engine and random ranking.")
+
+vt = {v["variant"]: v for v in variants}
+seed_test = np.array([v["test"] for v in variants if v["group"] == "Model"])
+full_te, full_va = ap["model"]["test"][0], ap["model"]["valid"][0]
+cal_ok = [r for r in cal_rows if r["n"] >= 100]
+cal_gap = max(abs(r["mean_predicted"] - r["observed_rate"]) for r in cal_ok)
+test_daily = [r for r in daily if r["date"] in test_days]
+min_day = min(test_daily, key=lambda r: r["model_recall"] or 0)
+worst_typ = min(typ_rows, key=lambda r: r["model_recall"])
+tests = []
+
+
+def add_test(name, criterion, result, ok, note=""):
+    tests.append({"test": name, "criterion": criterion, "result": result, "status": "pass" if ok else "fail", "note": note})
+
+
+add_test("Out-of-time performance", "Test PR-AUC at least 90% of validation", f"{full_te:.3f} vs {full_va:.3f}", full_te >= 0.9 * full_va)
+add_test("Beats current rules", "Higher PR-AUC and detection at the same budget",
+         f"PR-AUC {full_te:.3f} vs {ap['rules']['test'][0]:.3f}; detection {op_m['recall']:.0%} vs {op_r['recall']:.0%}",
+         full_te > ap["rules"]["test"][0] and op_m["recall"] > op_r["recall"])
+add_test("Beats a simple benchmark", "PR-AUC above logistic regression on the same features",
+         f"{full_te:.3f} vs {vt['Logistic regression']['test']:.3f}", full_te > vt["Logistic regression"]["test"])
+add_test("Seed stability", "PR-AUC spread across 3 seeds under 0.02", f"{seed_test.min():.3f} to {seed_test.max():.3f}",
+         seed_test.max() - seed_test.min() < 0.02)
+add_test("No leakage", "Shuffled training labels give near-random PR-AUC (under 3x random)",
+         f"{vt['Shuffled labels']['test']:.4f} vs random {y[te].mean():.4f}", vt["Shuffled labels"]["test"] < 3 * y[te].mean())
+add_test("Graph features add value", "PR-AUC falls by 0.01+ without them",
+         f"{full_te:.3f} to {vt['Without graph features']['test']:.3f}", full_te - vt["Without graph features"]["test"] >= 0.01)
+add_test("Not reliant on one feature", "Without payment type, PR-AUC keeps at least half its value",
+         f"{full_te:.3f} to {vt['Without payment type']['test']:.3f}", vt["Without payment type"]["test"] >= 0.5 * full_te)
+add_test("Calibration", "Predicted vs observed within 10 pts in every score band with 100+ transactions",
+         f"worst gap {100 * cal_gap:.1f} pts", cal_gap <= 0.10)
+add_test("Daily stability", "Every test day's detection at least 75% of the test-period rate",
+         f"lowest {min_day['model_recall']:.0%} ({min_day['date']}) vs {op_m['recall']:.0%}",
+         (min_day["model_recall"] or 0) >= 0.75 * op_m["recall"])
+add_test("Typology coverage", "Every typology detected at 30%+ at the default budget",
+         f"lowest {worst_typ['typology']} {worst_typ['model_recall']:.0%}", worst_typ["model_recall"] >= 0.30)
+add_test("Within capacity", "Test alerts a day within 20% of the budget",
+         f"{op_m['alerts'] / days_te:.0f} vs {DEFAULT_BUDGET}", op_m["alerts"] / days_te <= 1.2 * DEFAULT_BUDGET)
+write_dataset("validation_tests", tests, "Validation test register for this run: each test, its pass criterion (illustrative), the result and pass/fail.")
+n_pass = sum(t_["status"] == "pass" for t_ in tests)
+log("validation tests passed", n_pass, "of", len(tests))
+
+# ----------------------------------------------------------------------------- run log + decision
+psi_max, psi_feat = 0.0, ""
+for f in [f for f in FEATURES if f not in CAT and f not in CALENDAR]:
+    ref = F.loc[va, f].to_numpy(dtype=float)
+    ref = ref[~np.isnan(ref)]
+    for dte, g in df[te].groupby("date"):
+        cur_v = F.loc[g.index, f].to_numpy(dtype=float)
+        cur_v = cur_v[~np.isnan(cur_v)]
+        v = psi(ref, cur_v) if len(cur_v) else 0.0
+        if v > psi_max:
+            psi_max, psi_feat = v, LABEL[f]
+DATA_SHA = sha256_file(trans_path)
+log_path = RESULTS / "run_log.jsonl"
+prev_runs = [json.loads(l) for l in open(log_path) if l.strip()] if log_path.exists() else []
+prev = [r for r in prev_runs if r["decision"] == "Adopted" and r["data_sha"] == DATA_SHA[:16]]
+entry = {"run_id": RUN_ID, "version": VERSION, "generated": GENERATED, "change": CFG["change"], "reason": CFG["reason"],
+         "code_sha": CODE_SHA[:16], "data_sha": DATA_SHA[:16], "model_sha": model_sha[:16], "features": len(FEATURES),
+         "trees": int(best_iter), "valid_pr_auc": full_va, "test_pr_auc": full_te, "detection": op_m["recall"],
+         "precision": op_m["precision"], "alerts_per_day": op_m["alerts"] / days_te, "max_feature_psi": psi_max,
+         "max_feature_psi_name": psi_feat, "tests_passed": n_pass, "tests_total": len(tests)}
+# Decisions use validation results and unlabelled drift only; test results are evidence, not a selection tool.
+if not prev:
+    decision, why = "Adopted", "First run on this data: baseline."
+else:
+    pv = prev[-1]
+    c1 = full_va >= pv["valid_pr_auc"] - 0.01
+    c2 = psi_max <= max(pv["max_feature_psi"], 0.25)
+    decision = "Adopted" if (c1 and c2) else "Rejected"
+    why = (f"Validation PR-AUC {full_va:.3f} vs {pv['valid_pr_auc']:.3f} in {pv['version']} (allowed fall 0.01): {'ok' if c1 else 'too low'}. "
+           f"Max feature PSI {psi_max:.2f} vs {pv['max_feature_psi']:.2f}: {'ok' if c2 else 'worse'}.")
+entry.update(decision=decision, decision_note=why)
+with open(log_path, "a") as f:
+    f.write(json.dumps(clean(entry)) + "\n")
+all_runs = prev_runs + [clean(entry)]
+log("decision", decision, why)
+
+# ----------------------------------------------------------------------------- model card
 import platform
 import sklearn
 ach_share = float(((df["fmt"] == "ACH").to_numpy() & te & (y == 1)).sum() / max((te & (y == 1)).sum(), 1))
 card = [
     ("Model", "Laundering-transaction ranker"),
-    ("Version", "v1.0 (demo)"),
+    ("Version", f"{VERSION} (demo)"),
+    ("Run", RUN_ID),
     ("Status", "Demo on synthetic data, not approved. A real model would run in shadow mode before going live."),
     ("Owner", "Model developer (portfolio demo)"),
     ("Purpose", "Rank transfers so investigators review the likeliest laundering first, within a daily alert budget."),
@@ -695,21 +983,80 @@ card = [
     ("Label", "Is Laundering (synthetic ground truth). Real bank labels are suspicions (SMRs), late and biased toward reviewed alerts."),
     ("Split", f"By day: {burn_days[0]} history only (burn-in), {days[BURN_IN]} to {days[-N_TEST - N_VALID - 1]} train, {valid_days[0]} to {valid_days[-1]} validation (thresholds, early stopping), {test_days[0]} to {test_days[-1]} test. Days after {last_full} dropped: no normal traffic, only the ends of laundering patterns."),
     ("Train / valid / test rows", f"{int(tr.sum()):,} / {int(va.sum()):,} / {int(te.sum()):,}"),
-    ("Features", f"{len(FEATURES)}: transaction, velocity (1h / 24h / so far), and graph (distinct and new counterparties, pass-through, first-time pair, PageRank on the graph before validation). All use only earlier data."),
+    ("Features", f"{len(FEATURES)}: transaction, velocity (1h / 24h / {'to date' if W is None else '72h'}), and graph (counterparties, pass-through, first-time pair, PageRank on the graph before validation). All use only earlier data."),
+    ("Indicators", f"{len(INDICATORS)} red flags mapped from typologies to ledger fields; used for analysis and grounds for suspicion, not as model inputs."),
     ("Algorithm", f"LightGBM gradient-boosted trees, {best_iter} trees (early stopping on validation PR-AUC)."),
     ("Champion", f"A {len(RULES)}-scenario rules engine ({', '.join(r[0].lower() for r in RULES)}), thresholds tuned on the training days, alerts ranked by the best tripped rule's training precision."),
     ("Default threshold", f"{DEFAULT_BUDGET} alerts/day, chosen on validation (best F1)."),
-    ("Test PR-AUC", f"model {ap['model']['test'][0]:.3f} vs rules {ap['rules']['test'][0]:.3f} (random = {y[te].mean():.4f})"),
-    ("Explainability", "SHAP values from LightGBM's TreeSHAP (pred_contrib), shown as reason codes per alert."),
-    ("Monitoring", "Daily score PSI and feature PSI vs validation; daily precision and recall."),
+    ("Test PR-AUC", f"model {full_te:.3f} vs rules {ap['rules']['test'][0]:.3f} (random = {y[te].mean():.4f})"),
+    ("Validation tests", f"{n_pass} of {len(tests)} passed: " + "; ".join(f"{t_['test']} {t_['status'].upper()}" for t_ in tests)),
+    ("Explainability", "SHAP values from LightGBM's TreeSHAP (pred_contrib), shown as reason codes per alert, next to the indicators that fired."),
+    ("Monitoring", "Daily score PSI and feature PSI vs validation; daily precision and recall; alert volume against budget."),
     ("Known shortcut", f"{100 * ach_share:.0f}% of test-period laundering is paid by ACH, so payment format is the top feature. That is a quirk of the simulator; on real data a feature this strong would be challenged before approval."),
-    ("Limitations", "Synthetic data; transfer-level not customer-level; graph features use the training window only; labels are perfect here but not in real life; one seed."),
-    ("Data SHA-256", sha256_file(trans_path)[:16] + "…"),
+    ("Limitations", "Synthetic data; transfer-level not customer-level; graph features use the training window only; labels are perfect here but not in real life."),
+    ("Data SHA-256", DATA_SHA[:16] + "…"),
     ("Model SHA-256", model_sha[:16] + "…"),
-    ("Code SHA-256", hashlib.sha256(CODE.encode()).hexdigest()[:16] + "…"),
+    ("Code SHA-256", CODE_SHA[:16] + "…"),
     ("Environment", f"Python {platform.python_version()}, LightGBM {lgb.__version__}, scikit-learn {sklearn.__version__}, pandas {pd.__version__}"),
     ("Trained (UTC)", GENERATED),
-    ("Change log", "v1.0: first version."),
+    ("Decision", f"{decision}. {why}"),
+    ("Change log", " | ".join(f"{r['version']} ({r['run_id']}): {r['change']}, {r['decision'].lower()}" for r in all_runs)),
 ]
 write_dataset("model_card", [{"field": a, "value": b} for a, b in card], "Model card: what the model is, how it was built and validated, and its limits.")
-log("done")
+
+
+# ----------------------------------------------------------------------------- validation report (markdown, no tables)
+def pc(v):
+    return "n/a" if v is None else f"{100 * v:.1f}%"
+
+
+L = [f"# Validation report: {RUN_ID}", "",
+     f"- Version: {VERSION}. Change: {CFG['change']}.",
+     f"- Why: {CFG['reason']}",
+     f"- Decision: **{decision}**. {why}",
+     f"- Generated {GENERATED}. Code {CODE_SHA[:16]}, data {DATA_SHA[:16]}, model {model_sha[:16]}.",
+     f"- Environment: Python {platform.python_version()}, LightGBM {lgb.__version__}, scikit-learn {sklearn.__version__}, pandas {pd.__version__}.",
+     "", "## Data", "",
+     f"- Burn-in {burn_days[0]}; train {days[BURN_IN]} to {days[-N_TEST - N_VALID - 1]} ({int(tr.sum()):,} rows); "
+     f"validation {valid_days[0]} to {valid_days[-1]} ({int(va.sum()):,}); test {test_days[0]} to {test_days[-1]} ({int(te.sum()):,}).",
+     f"- Laundering rate: train {100 * y[tr].mean():.3f}%, validation {100 * y[va].mean():.3f}%, test {100 * y[te].mean():.3f}%."]
+L += [f"- {d['check']}: {d['value']} ({d['status']})" for d in dq]
+L += ["", "## Indicators (typology to ledger fields)", ""]
+L += [f"- {r['indicator']}: {r['logic']}. Fields: {r['fields']}. Typologies: {r['typologies']}. "
+      f"Lift {r['train_lift']:.1f}x on train, {r['test_lift']:.1f}x on test; fires on {pc(r['train_flag_rate'])} of training transactions."
+      if r["train_lift"] is not None and r["test_lift"] is not None else f"- {r['indicator']}: {r['logic']}. No hits." for r in ind_rows]
+L += ["", "## Thresholds", "",
+      f"- Model: {DEFAULT_BUDGET} alerts a day, the budget with the best validation F1 ({f1_va[DEFAULT_BUDGET]:.3f}). "
+      f"Score threshold {thr_m:.4f}, fixed on validation and applied to test unchanged."]
+L += [f"- Rule {r[0]}: {r[1]}; training precision {pc(r[4])} on {r[5]:,} hits." for r in RULES]
+L += ["", "## Test results", ""]
+L += [f"- {t_['status'].upper()}: {t_['test']}. {t_['result']}. Criterion: {t_['criterion']}." for t_ in tests]
+L += ["", "## PR-AUC by variant (validation / test)", ""]
+L += [f"- {v['variant']}: {v['valid']:.3f} / {v['test']:.3f}" for v in variants]
+L += ["", f"## Performance at {DEFAULT_BUDGET} a day (test)", "",
+      f"- Model: {op_m['alerts'] / days_te:.0f} alerts a day, detection {pc(op_m['recall'])}, precision {pc(op_m['precision'])}.",
+      f"- Rules: {op_r['alerts'] / days_te:.0f} alerts a day, detection {pc(op_r['recall'])}, precision {pc(op_r['precision'])}.",
+      "", "## Explainability (mean |SHAP|, top 10)", ""]
+L += [f"- {g['label']} ({g['group']}): {g['mean_abs_shap']:.3f}" for g in glob[:10]]
+L += ["", "## Monitoring baseline", ""]
+L += [f"- {r['date']}: score PSI {r['score_psi']:.3f}, alerts {r['model_alerts']}, detection {pc(r['model_recall'])}" for r in test_daily]
+L += [f"- Largest feature PSI: {psi_max:.2f} ({psi_feat}). Calendar features are left out of drift checks.",
+      "", "## Limitations", "",
+      f"- {100 * ach_share:.0f}% of test laundering is ACH, so payment format is a shortcut the simulator allows.",
+      "- Synthetic labels; transfer-level, not customer-level; one dataset."]
+report = "\n".join(L) + "\n"
+(OUT / "report.md").write_text(report)
+(RESULTS / "reports").mkdir(exist_ok=True)
+(RESULTS / "reports" / f"{RUN_ID}.md").write_text(report)
+
+# ----------------------------------------------------------------------------- publish
+OUT_DASH = RESULTS / "dashboard"
+OUT_DASH.mkdir(exist_ok=True)
+if decision == "Adopted":
+    for old in OUT_DASH.glob("*.json"):
+        old.unlink()
+    for f in OUT.glob("*.json"):
+        shutil.copy(f, OUT_DASH / f.name)
+with open(OUT_DASH / "run_log.json", "w") as f:
+    json.dump(clean({"rows": all_runs, "meta": [{"label": "What this is", "value": "Every pipeline run: change, reason, results, decision."}]}), f, separators=(",", ":"))
+log("done", RUN_ID, decision)
