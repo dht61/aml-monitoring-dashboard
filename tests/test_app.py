@@ -10,7 +10,7 @@ def test_app_runs_and_reacts():
     at = AppTest.from_file(APP, default_timeout=120).run()
     assert not at.exception, at.exception
     labels = [m.label for m in at.metric]
-    assert labels == ["Alerts a day", "Laundering caught", "False-positive rate", "Ranking quality (PR-AUC)"], labels
+    assert labels == ["Alerts / day", "Detection rate", "False positive rate", "PR-AUC"], labels
     first = {m.label: m.value for m in at.metric}
     print("default:", first)
 
@@ -18,7 +18,7 @@ def test_app_runs_and_reacts():
     assert not at.exception, at.exception
     second = {m.label: m.value for m in at.metric}
     print("budget 100:", second)
-    assert second["Alerts a day"] != first["Alerts a day"]
+    assert second["Alerts / day"] != first["Alerts / day"]
 
     for b in (5, 3000):
         at.select_slider(key="budget").set_value(b).run()

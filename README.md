@@ -6,14 +6,14 @@ is IBM's synthetic AML transactions (HI-Small, 5.08M transfers).
 
 ## Pages
 
-- **Overview**: alerts a day, share of laundering caught, false-positive rate and PR-AUC, each against the rules;
-  recall by alert budget; alert outcomes; top features; open monitoring flags.
-- **Performance**: precision by budget, precision-recall curve, daily recall and precision, calibration.
-- **Coverage**: recall by laundering typology and by payment format; hits and precision for each rule.
-- **Explainability**: SHAP importance, a beeswarm, and a waterfall for any single alert.
-- **Monitoring**: eight checks with warn / breach limits, alerts a day against the budget, score PSI and feature drift.
+- **Overview**: alerts / day, detection rate, false positive rate, PR-AUC; detection rate by budget; alert outcomes;
+  top drivers; open flags.
+- **Performance**: precision by budget, precision-recall curve, daily performance, calibration.
+- **Coverage**: detection by typology and by payment type; rule performance.
+- **Explainability**: feature importance, SHAP summary, alert explanation (waterfall).
+- **Monitoring**: health checks with warn / breach limits, alert volume, score and feature stability (PSI).
 
-The sidebar slider sets the daily alert budget and every page follows it.
+The sidebar sets the daily alert budget; every page follows it.
 
 ## Results
 
