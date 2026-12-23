@@ -772,10 +772,10 @@ for j, (name, logic, fields, hit, typs, feat) in enumerate(INDICATORS):
            "feature": feat if feat in FEATURES else None}
     for sname, m in (("train", tr), ("test", te)):
         h = hit & m
-        rate = y[h].mean() if h.sum() else None
+        ind_rate = y[h].mean() if h.sum() else None
         row[f"{sname}_flag_rate"] = h.sum() / m.sum()
-        row[f"{sname}_rate"] = rate
-        row[f"{sname}_lift"] = rate / y[m].mean() if rate is not None else None
+        row[f"{sname}_rate"] = ind_rate
+        row[f"{sname}_lift"] = ind_rate / y[m].mean() if ind_rate is not None else None
         row[f"{sname}_recall"] = (h & (y == 1)).sum() / max((m & (y == 1)).sum(), 1)
     ind_rows.append(row)
 write_dataset("indicators", ind_rows, "Red-flag indicators: the yes/no test on ledger fields, the typologies each points to, and how much more often laundering occurs when it fires (lift), on the training days and the test days.")
