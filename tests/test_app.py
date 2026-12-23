@@ -1,10 +1,10 @@
-"""Headless smoke test: runs the app, changes the budget, opens every documentation section, checks nothing throws."""
+"""Headless smoke test: runs the app, changes the budget, opens every view, checks nothing throws."""
 from pathlib import Path
 
 from streamlit.testing.v1 import AppTest
 
 APP = str(Path(__file__).resolve().parents[1] / "app.py")
-SECTIONS = ["How it works", "Explainability", "Alerts", "Versions"]
+CARDS = {"Model": "Documentation", "Top driver": "Explainability", "Highest-scoring alert": "Alerts"}
 
 
 def ok(at):
@@ -28,25 +28,24 @@ def test_app_runs_and_reacts():
         at.select_slider(key="budget").set_value(b).run()
         ok(at)
 
-    # each insight card's Details button opens its documentation section
-    for sec in SECTIONS:
+    # each insight card's Details button opens its view
+    for title, target in CARDS.items():
         at.session_state["view"] = "Overview"
         at.run()
         ok(at)
-        at.button(key=f"go_{sec}").click().run()
+        at.button(key=f"go_{title}").click().run()
         ok(at)
-        assert at.session_state["view"] == "Documentation" and at.session_state["doc"] == sec, sec
+        assert at.session_state["view"] == target, (title, at.session_state["view"])
         keys = {w.key for w in at.selectbox}
-        if sec == "Alerts":
+        if target == "Alerts":
             at.selectbox(key="alert").set_value("A-002").run()
             ok(at)
-        if sec == "Versions" and "report_run" in keys:
+        if target == "Documentation" and "report_run" in keys:
             runs = at.selectbox(key="report_run").options
             at.selectbox(key="report_run").set_value(runs[-1]).run()
             ok(at)
             print("versions:", runs)
-        print("opened:", sec, "pending panels:", len(at.info))
-
+        print("opened:", target, "pending panels:", len(at.info))
 
 if __name__ == "__main__":
     test_app_runs_and_reacts()

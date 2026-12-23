@@ -327,6 +327,24 @@ def budget_chart(metric: str, budget: int, height: int) -> go.Figure:
     return style(fig, height, hover="x unified")
 
 
+GROUP_COLORS = {"Graph": "#eb6834", "Velocity": "#1baf7a", "Transaction": "#6250d6"}
+
+
+def shap_bars(n: int, height: int) -> go.Figure:
+    s_ = sg.sort_values("rank").head(n)
+    share = sg.groupby("group").mean_abs_shap.sum() / sg.mean_abs_shap.sum()
+    fig = go.Figure()
+    for g, c in GROUP_COLORS.items():
+        t = s_[s_.group == g]
+        fig.add_bar(x=t.mean_abs_shap, y=t.label, orientation="h", name=f"{g} {share.get(g, 0):.0%}", marker_color=c,
+                    text=[f"{v:.2f}" for v in t.mean_abs_shap], textposition="outside", cliponaxis=False,
+                    hovertemplate=f"%{{y}}<br>{g} feature<br>mean |SHAP| %{{x:.3f}} log-odds<extra></extra>")
+    fig.update_yaxes(categoryorder="array", categoryarray=list(s_.label)[::-1], showgrid=False)
+    fig.update_xaxes(showticklabels=False, range=[0, s_.mean_abs_shap.max() * 1.18])
+    fig.update_layout(barmode="overlay")
+    return style(fig, height)
+
+
 # ---------- sidebar ----------
 if "budget" not in st.session_state:
     st.session_state.budget = DEFAULT_BUDGET
@@ -352,12 +370,9 @@ st.markdown("## Transaction Monitoring")
 st.caption(f"Test {period(kpis.test_period)} · {short(N_TEST)} txns · {N_LAUND:,} laundering · model {version} · budget {budget:,}/day")
 
 
-VIEWS = ["Overview", "Documentation"]
-SECTIONS = ["How it works", "Explainability", "Alerts", "Versions"]
-for _k, _v in (("view", VIEWS[0]), ("doc", SECTIONS[0])):
-    # widget keys are dropped while hidden; *_prev keeps the last choice
-    st.session_state.setdefault(f"{_k}_prev", _v)
-    st.session_state.setdefault(_k, st.session_state[f"{_k}_prev"])
+VIEWS = ["Overview", "Explainability", "Alerts", "Documentation"]
+st.session_state.setdefault("view_prev", VIEWS[0])
+st.session_state.setdefault("view", st.session_state.view_prev)
 
 
 def keep(key: str) -> None:
@@ -367,17 +382,17 @@ def keep(key: str) -> None:
     st.session_state[f"{key}_prev"] = st.session_state[key]
 
 
-def open_section(section: str) -> None:
-    st.session_state.update(view="Documentation", view_prev="Documentation", doc=section, doc_prev=section)
+def open_view(v: str) -> None:
+    st.session_state.update(view=v, view_prev=v)
 
 
-def insight(col, title: str, value: str, note: str, section: str) -> None:
+def insight(col, title: str, value: str, note: str, target: str) -> None:
     with col, st.container(border=True):
         st.caption(title)
         st.markdown(f"<div style='font-size:1.35rem; font-weight:600; line-height:1.25'>{escape(value)}</div>",
                     unsafe_allow_html=True)
         st.caption(note)
-        st.button("Details →", key=f"go_{section}", on_click=open_section, args=(section,))
+        st.button("Details →", key=f"go_{title}", on_click=open_view, args=(target,))
 
 
 # ---------- Overview ----------
@@ -399,7 +414,7 @@ def overview() -> None:
 
     c = st.columns(4)
     insight(c[0], "Model", CARD.get("Model type", "—"),
-            f"{len(sg)} features · threshold {DEFAULT_BUDGET} alerts/day", "How it works")
+            f"{len(sg)} features · threshold {DEFAULT_BUDGET} alerts/day", "Documentation")
     top = sg.sort_values("rank").iloc[0]
     insight(c[1], "Top driver", top.label, f"{top.mean_abs_shap / sg.mean_abs_shap.sum():.0%} of SHAP weight", "Explainability")
     first = queue.sort_values("score", ascending=False).iloc[0]
@@ -407,11 +422,11 @@ def overview() -> None:
     insight(c[2], "Highest-scoring alert", f"{first.alert_id} · score {first.score:.2f}",
             f"{n_flags} red flags · {first.outcome}", "Alerts")
     if runs is None:
-        insight(c[3], "Versions", "—", "Appears after the next pipeline run", "Versions")
+        insight(c[3], "Versions", "—", "Appears after the next pipeline run", "Documentation")
     else:
         n_ad = int((runs.decision == "Adopted").sum())
         insight(c[3], "Live version", str(ADOPTED.version) if ADOPTED is not None else "—",
-                f"{len(runs)} versions · {n_ad} adopted, {len(runs) - n_ad} rejected", "Versions")
+                f"{len(runs)} versions · {n_ad} adopted, {len(runs) - n_ad} rejected", "Documentation")
 
     left, right = st.columns([2, 1])
     with left, st.container(border=True):
@@ -448,7 +463,7 @@ def overview() -> None:
         st.markdown(f"<div class='fc-grid fc-checks'>{check_cards(failed + CHECKS)}</div>", unsafe_allow_html=True)
 
 # ---------- Documentation ----------
-def doc_how() -> None:
+def documentation() -> None:
     n_feat = int(ADOPTED.features) if ADOPTED is not None else len(sg)
     trees = f" · {int(ADOPTED.trees)} trees" if ADOPTED is not None and pd.notna(ADOPTED.get("trees")) else ""
     model_type = CARD.get("Model type", "LightGBM")
@@ -468,16 +483,24 @@ def doc_how() -> None:
             f"<div class='s'><div class='k'>{i + 1}</div><div class='n'>{escape(n)}</div><div class='t'>{escape(v)}</div></div>"
             for i, (n, v) in enumerate(steps))
         st.markdown(f"<div class='fc-flow'>{html}</div>", unsafe_allow_html=True)
-    with st.container(border=True):
-        card_head("Model card", "What the model is, how it was built and validated, and its limits")
+        st.caption(f"Each transfer gets {n_feat} features built only from earlier ledger data. {model_type} turns them into a "
+                   f"probability; the top {DEFAULT_BUDGET} a day become alerts, each explained by SHAP. Every change is a new "
+                   "version, adopted or rejected on validation results.")
+    versions()
+    with st.expander("Model card"):
         cols = st.columns(2)
         for i, r in enumerate(card.itertuples()):
             cols[i % 2].markdown(f"**{r.field}**  \n{md_safe(r.value)}")
 
 
-def doc_explain() -> None:
-    with st.container(border=True):
-        card_head("SHAP summary", "Top features · dot = txn · darker = higher value · exact TreeSHAP, log-odds")
+# ---------- Explainability ----------
+def explainability() -> None:
+    a, b = st.columns(2)
+    with a, st.container(border=True):
+        card_head("Feature importance", "Mean |SHAP| · 20K test txns · colour = feature group")
+        show(shap_bars(12, 470), "exp_bars")
+    with b, st.container(border=True):
+        card_head("SHAP summary", "Dot = txn · darker = higher value · log-odds")
         feats = list(dict.fromkeys(sp.feature))
         labels = {f_: sp.loc[sp.feature == f_, "label"].iloc[0] for f_ in feats}
         rng = np.random.default_rng(0)
@@ -501,7 +524,8 @@ def doc_explain() -> None:
         show(style(fig, 470, legend=False), "mod_swarm")
 
 
-def doc_alerts() -> None:
+# ---------- Alerts ----------
+def alerts() -> None:
     q = queue.set_index("alert_id")
     ids = list(q.index)
     has_grounds = "grounds" in queue.columns
@@ -571,7 +595,7 @@ def doc_alerts() -> None:
         show(style(fig, 400, legend=False), "rev_wf")
 
 
-def doc_versions() -> None:
+def versions() -> None:
     if runs is None:
         pending()
     else:
@@ -681,8 +705,4 @@ def doc_versions() -> None:
 
 # ---------- layout ----------
 view = st.segmented_control("View", VIEWS, key="view", on_change=keep, args=("view",), label_visibility="collapsed")
-if view == "Overview":
-    overview()
-else:
-    sec = st.segmented_control("Section", SECTIONS, key="doc", on_change=keep, args=("doc",), label_visibility="collapsed")
-    {"How it works": doc_how, "Explainability": doc_explain, "Alerts": doc_alerts, "Versions": doc_versions}[sec]()
+{"Overview": overview, "Explainability": explainability, "Alerts": alerts, "Documentation": documentation}[view]()
