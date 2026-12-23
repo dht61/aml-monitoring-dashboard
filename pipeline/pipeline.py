@@ -47,12 +47,14 @@ VERSIONS = {
     "v1.1": dict(model="gboost", window=3 * DAY, params=BASE_PARAMS, min_gain=-0.01,
                  change="Features: 'to date' counts replaced by 72-hour windows",
                  reason="v1.0 breached the feature PSI limit: cumulative counts grow with time by construction."),
-    "v1.2": dict(model="gboost", window=3 * DAY, params="search", min_gain=0.0,
+    "v1.2": dict(model="gboost", window=None, params="search", min_gain=0.005,
                  change="Parameters: tree size and learning rate tuned on validation",
-                 reason="The starting settings were never tuned; a small grid on the validation days checks them."),
-    "v1.3": dict(model="logreg", window=3 * DAY, params=None, min_gain=-0.01,
+                 reason="The starting settings were never tuned; a small grid on the validation days checks them. "
+                        "Built on v1.0, since v1.1 was rejected. Adopted only if a setting beats the current one by 0.005."),
+    "v1.3": dict(model="logreg", window=None, params=None, min_gain=-0.01,
                  change="Model: logistic regression instead of gradient boosting",
-                 reason="A simpler, fully linear model is preferred if it is nearly as good (within 0.01 PR-AUC)."),
+                 reason="A simpler, fully linear model is preferred if it is nearly as good (within 0.01 PR-AUC). "
+                        "Built on the adopted version's features."),
 }
 # Day of week is never used: only 4 training days, and Thursday appears in test but never in training.
 DROP = ["dow"]
