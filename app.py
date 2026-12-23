@@ -386,16 +386,66 @@ def open_view(v: str) -> None:
     st.session_state.update(view=v, view_prev=v)
 
 
-def insight(col, title: str, value: str, note: str, target: str) -> None:
-    with col, st.container(border=True):
-        st.caption(title)
-        st.markdown(f"<div style='font-size:1.35rem; font-weight:600; line-height:1.25'>{escape(value)}</div>",
-                    unsafe_allow_html=True)
-        st.caption(note)
-        st.button("Details →", key=f"go_{title}", on_click=open_view, args=(target,))
+def details(target: str, key: str) -> None:
+    st.button("Details →", key=f"go_{key}", on_click=open_view, args=(target,))
 
 
-# ---------- Overview ----------
+def outcomes_grid() -> None:
+    cells = [
+        ("Caught", True, m_row.caught, m_row.recall, r_row.caught),
+        ("Missed", False, m_row.missed, m_row.missed / N_LAUND, r_row.missed),
+        ("False positive", False, m_row.false_alarms, m_row.false_alarms / N_NORMAL, r_row.false_alarms),
+        ("Cleared", True, N_NORMAL - m_row.false_alarms, (N_NORMAL - m_row.false_alarms) / N_NORMAL, N_NORMAL - r_row.false_alarms),
+    ]
+
+    def cell(label, good, value, share, rules_value):
+        bg = f"background: rgba(42,120,214,{0.10 + 0.40 * share:.2f});" if good else "border: 1px dashed #a3a29c;"
+        return (f"<div class='c' style='{bg}'><div class='v'>{num(value)}</div>"
+                f"<div class='l'>{label} · {pct(share)}</div><div class='r'>rules {num(rules_value)}</div></div>")
+
+    st.markdown(
+        "<div class='fc-grid fc-cm'><div></div><div class='h'>Alerted</div><div class='h'>Not alerted</div>"
+        f"<div class='rh'>Laundering</div>{cell(*cells[0])}{cell(*cells[1])}"
+        f"<div class='rh'>Normal</div>{cell(*cells[2])}{cell(*cells[3])}</div>",
+        unsafe_allow_html=True,
+    )
+
+
+def status_items() -> list[dict]:
+    failed = [] if vtests is None else [
+        dict(check=t.test, value="Failed", ref="", status="breach", note=t.result)
+        for t in vtests.itertuples() if t.status == "fail"]
+    return failed + CHECKS
+
+
+def version_chart(height: int) -> go.Figure:
+    adopted = runs.decision == "Adopted"
+    fig = go.Figure(go.Bar(
+        x=list(runs.version), y=runs.valid_pr_auc, marker_color=[MODEL if a_ else RULES for a_ in adopted],
+        text=[f"{v:.3f}<br>{d}" for v, d in zip(runs.valid_pr_auc, runs.decision)], textposition="outside", cliponaxis=False,
+        customdata=runs.change, hovertemplate="%{x}: validation PR-AUC %{y:.3f}<br>%{customdata}<extra></extra>"))
+    fig.update_yaxes(range=[0, runs.valid_pr_auc.max() * 1.3], showticklabels=False)
+    return style(fig, height, legend=False)
+
+
+def threshold_chart(height: int) -> go.Figure:
+    s_ = op[op.method == "model"].sort_values("budget_per_day")
+    f1 = 2 * s_.valid_precision * s_.valid_recall / (s_.valid_precision + s_.valid_recall)
+    fig = go.Figure()
+    for y_, name, dash in ((s_.valid_precision, "Precision", "dot"), (s_.valid_recall, "Recall", "solid"), (f1, "F1", "solid")):
+        fig.add_scatter(x=s_.budget_per_day, y=y_, name=name, mode="lines+markers",
+                        line=dict(color=MODEL if name != "F1" else "#0b0b0b", width=2.5 if name != "F1" else 2, dash=dash),
+                        marker=dict(size=5), hovertemplate=f"{name}: %{{y:.1%}}<extra></extra>")
+    best = s_[s_.budget_per_day == DEFAULT_BUDGET]
+    fig.add_scatter(x=best.budget_per_day, y=f1[best.index], mode="markers", showlegend=False, hoverinfo="skip",
+                    marker=dict(size=13, color="#0b0b0b", line=dict(color="white", width=2)))
+    fig.add_vline(x=DEFAULT_BUDGET, line=dict(color=INK_2, dash="dash", width=1))
+    fig.update_xaxes(type="log", tickvals=[5, 10, 30, 100, 300, 1000, 3000], title="Alerts / day (log)")
+    fig.update_yaxes(range=[0, 1.02], tickformat=".0%")
+    return style(fig, height, hover="x unified")
+
+
+# ---------- Overview: the main charts, each opens its detail page ----------
 def overview() -> None:
     c = st.columns(4)
     c[0].metric("Alerts / day", num(m_row.test_alerts_per_day),
@@ -412,58 +462,51 @@ def overview() -> None:
                 f"{kpis.model_pr_auc / kpis.rules_pr_auc:.0f}× rules", border=True,
                 help=f"All thresholds. Rules {kpis.rules_pr_auc:.3f}, random {kpis.baseline_pr_auc:.4f}.")
 
-    c = st.columns(4)
-    status = f"{N_PASS}/{len(vtests)} tests passed" if vtests is not None else f"{N_BREACH + N_WARN} checks flagged"
-    insight(c[0], "Status", status, f"Monitoring: {N_BREACH} breach, {N_WARN} warning", "Insights")
-    top = sg.sort_values("rank").iloc[0]
-    insight(c[1], "Top driver", top.label, f"{top.mean_abs_shap / sg.mean_abs_shap.sum():.0%} of SHAP weight", "Documentation")
-    first = queue.sort_values("score", ascending=False).iloc[0]
-    n_flags = len(first.grounds) if "grounds" in queue.columns else 0
-    insight(c[2], "Highest-scoring alert", f"{first.alert_id} · score {first.score:.2f}",
-            f"{n_flags} red flags · {first.outcome}", "Alerts")
-    if runs is None:
-        insight(c[3], "Versions", "—", "Appears after the next pipeline run", "Documentation")
-    else:
-        n_ad = int((runs.decision == "Adopted").sum())
-        insight(c[3], "Live version", str(ADOPTED.version) if ADOPTED is not None else "—",
-                f"{len(runs)} versions · {n_ad} adopted, {len(runs) - n_ad} rejected", "Documentation")
-
-
-# ---------- Insights ----------
-def insights() -> None:
     left, right = st.columns([2, 1])
     with left, st.container(border=True):
         card_head("Detection rate by budget", "Test · dashed = selected")
-        show(budget_chart("recall", budget, 330), "ov_recall")
+        show(budget_chart("recall", budget, 300), "ov_recall")
+        details("Insights", "performance")
     with right, st.container(border=True):
         card_head("Alert outcomes", "Test · model, rules in grey")
-        cells = [
-            ("Caught", True, m_row.caught, m_row.recall, r_row.caught),
-            ("Missed", False, m_row.missed, m_row.missed / N_LAUND, r_row.missed),
-            ("False positive", False, m_row.false_alarms, m_row.false_alarms / N_NORMAL, r_row.false_alarms),
-            ("Cleared", True, N_NORMAL - m_row.false_alarms, (N_NORMAL - m_row.false_alarms) / N_NORMAL, N_NORMAL - r_row.false_alarms),
-        ]
+        outcomes_grid()
+        details("Alerts", "alerts")
+    a, b, c3 = st.columns(3)
+    with a, st.container(border=True):
+        card_head("Top drivers", "Mean |SHAP|")
+        show(shap_bars(6, 260), "ov_shap")
+        details("Documentation", "explain")
+    with b, st.container(border=True):
+        card_head("Versions", "Validation PR-AUC · blue = adopted")
+        if runs is None:
+            pending()
+        else:
+            show(version_chart(260), "ov_versions")
+        details("Documentation", "versions")
+    with c3, st.container(border=True):
+        flagged = [c_ for c_ in status_items() if c_["status"] != "ok"]
+        card_head("Status", (f"Tests {N_PASS}/{len(vtests)} passed · " if vtests is not None else "") +
+                  f"{N_BREACH} breach, {N_WARN} warning")
+        if not flagged:
+            st.success("All checks within limits.")
+        st.markdown(f"<div class='fc-grid'>{check_cards(flagged[:4], with_ref=False)}</div>", unsafe_allow_html=True)
+        details("Insights", "status")
 
-        def cell(label, good, value, share, rules_value):
-            bg = f"background: rgba(42,120,214,{0.10 + 0.40 * share:.2f});" if good else "border: 1px dashed #a3a29c;"
-            return (f"<div class='c' style='{bg}'><div class='v'>{num(value)}</div>"
-                    f"<div class='l'>{label} · {pct(share)}</div><div class='r'>rules {num(rules_value)}</div></div>")
 
-        st.markdown(
-            "<div class='fc-grid fc-cm'><div></div><div class='h'>Alerted</div><div class='h'>Not alerted</div>"
-            f"<div class='rh'>Laundering</div>{cell(*cells[0])}{cell(*cells[1])}"
-            f"<div class='rh'>Normal</div>{cell(*cells[2])}{cell(*cells[3])}</div>",
-            unsafe_allow_html=True,
-        )
-
+# ---------- Insights: performance, the threshold decision, monitoring ----------
+def insights() -> None:
+    a, b = st.columns(2)
+    with a, st.container(border=True):
+        card_head("Detection rate by budget", "Test · model vs rules · dashed = selected")
+        show(budget_chart("recall", budget, 320), "in_recall")
+    with b, st.container(border=True):
+        card_head("Threshold decision", f"Validation · {DEFAULT_BUDGET}/day has the best F1, so it is the default")
+        show(threshold_chart(320), "in_threshold")
     with st.container(border=True):
-        failed = [] if vtests is None else [
-            dict(check=t.test, value="Failed", ref="", status="breach", note=t.result)
-            for t in vtests.itertuples() if t.status == "fail"]
-        sub = (f"Validation tests {N_PASS}/{len(vtests)} passed · " if vtests is not None else "") + \
-            f"monitoring {N_BREACH} breach, {N_WARN} warning · limits illustrative"
-        card_head("Status", sub)
-        st.markdown(f"<div class='fc-grid fc-checks'>{check_cards(failed + CHECKS)}</div>", unsafe_allow_html=True)
+        card_head("Status", (f"Validation tests {N_PASS}/{len(vtests)} passed · " if vtests is not None else "") +
+                  f"monitoring {N_BREACH} breach, {N_WARN} warning · limits illustrative")
+        st.markdown(f"<div class='fc-grid fc-checks'>{check_cards(status_items())}</div>", unsafe_allow_html=True)
+
 
 # ---------- Documentation ----------
 def documentation() -> None:
@@ -532,7 +575,11 @@ def alerts() -> None:
     q = queue.set_index("alert_id")
     ids = list(q.index)
     has_grounds = "grounds" in queue.columns
-    with st.container(border=True):
+    left, right = st.columns([1, 2])
+    with left, st.container(border=True):
+        card_head("Alert outcomes", f"Test · {budget}/day · model, rules in grey")
+        outcomes_grid()
+    with right, st.container(border=True):
         card_head("Alert queue", f"Sample of {len(q)} test alerts · select a row")
         view = pd.DataFrame({
             "Alert": ids,

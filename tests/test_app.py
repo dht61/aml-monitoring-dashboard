@@ -4,7 +4,7 @@ from pathlib import Path
 from streamlit.testing.v1 import AppTest
 
 APP = str(Path(__file__).resolve().parents[1] / "app.py")
-CARDS = {"Status": "Insights", "Top driver": "Documentation", "Highest-scoring alert": "Alerts"}
+CARDS = {"performance": "Insights", "alerts": "Alerts", "explain": "Documentation", "versions": "Documentation", "status": "Insights"}
 
 
 def ok(at):
@@ -28,7 +28,7 @@ def test_app_runs_and_reacts():
         at.select_slider(key="budget").set_value(b).run()
         ok(at)
 
-    # each insight card's Details button opens its view
+    # each overview chart's Details button opens its page
     for title, target in CARDS.items():
         at.session_state["view"] = "Overview"
         at.run()
