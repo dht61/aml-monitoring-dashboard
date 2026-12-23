@@ -7,14 +7,13 @@ is IBM's synthetic AML transactions (HI-Small, 5.08M transfers).
 
 ## Pages
 
-- **Overview**: alerts / day, detection rate, false positive rate, PR-AUC; insight cards that link to the detail
-  pages; detection by budget; alert outcomes; status (validation tests and monitoring checks against warn / breach
-  limits).
-- **Explainability**: SHAP feature importance and summary (exact TreeSHAP, log-odds).
+- **Overview**: alerts / day, detection rate, false positive rate, PR-AUC; insight cards that open the detail pages.
+- **Insights**: detection by budget; alert outcomes; status (validation tests and monitoring checks against warn /
+  breach limits).
 - **Alerts**: the alert queue; for the selected alert, the red flags that fired (grounds for suspicion) and its SHAP
   score breakdown.
-- **Documentation**: how the model works; every version with its change, reason, results, tests and adopt / reject
-  decision; what changed vs the previous adopted version; the validation report each run writes; the model card.
+- **Documentation**: how the model works; explainability (SHAP feature importance and summary); every version with its
+  change, reason, results, tests and adopt / reject decision; the validation report each run writes; the model card.
 
 The sidebar sets the daily alert budget.
 

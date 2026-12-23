@@ -370,7 +370,7 @@ st.markdown("## Transaction Monitoring")
 st.caption(f"Test {period(kpis.test_period)} · {short(N_TEST)} txns · {N_LAUND:,} laundering · model {version} · budget {budget:,}/day")
 
 
-VIEWS = ["Overview", "Explainability", "Alerts", "Documentation"]
+VIEWS = ["Overview", "Insights", "Alerts", "Documentation"]
 st.session_state.setdefault("view_prev", VIEWS[0])
 st.session_state.setdefault("view", st.session_state.view_prev)
 
@@ -413,10 +413,10 @@ def overview() -> None:
                 help=f"All thresholds. Rules {kpis.rules_pr_auc:.3f}, random {kpis.baseline_pr_auc:.4f}.")
 
     c = st.columns(4)
-    insight(c[0], "Model", CARD.get("Model type", "—"),
-            f"{len(sg)} features · threshold {DEFAULT_BUDGET} alerts/day", "Documentation")
+    status = f"{N_PASS}/{len(vtests)} tests passed" if vtests is not None else f"{N_BREACH + N_WARN} checks flagged"
+    insight(c[0], "Status", status, f"Monitoring: {N_BREACH} breach, {N_WARN} warning", "Insights")
     top = sg.sort_values("rank").iloc[0]
-    insight(c[1], "Top driver", top.label, f"{top.mean_abs_shap / sg.mean_abs_shap.sum():.0%} of SHAP weight", "Explainability")
+    insight(c[1], "Top driver", top.label, f"{top.mean_abs_shap / sg.mean_abs_shap.sum():.0%} of SHAP weight", "Documentation")
     first = queue.sort_values("score", ascending=False).iloc[0]
     n_flags = len(first.grounds) if "grounds" in queue.columns else 0
     insight(c[2], "Highest-scoring alert", f"{first.alert_id} · score {first.score:.2f}",
@@ -428,6 +428,9 @@ def overview() -> None:
         insight(c[3], "Live version", str(ADOPTED.version) if ADOPTED is not None else "—",
                 f"{len(runs)} versions · {n_ad} adopted, {len(runs) - n_ad} rejected", "Documentation")
 
+
+# ---------- Insights ----------
+def insights() -> None:
     left, right = st.columns([2, 1])
     with left, st.container(border=True):
         card_head("Detection rate by budget", "Test · dashed = selected")
@@ -486,6 +489,7 @@ def documentation() -> None:
         st.caption(f"Each transfer gets {n_feat} features built only from earlier ledger data. {model_type} turns them into a "
                    f"probability; the top {DEFAULT_BUDGET} a day become alerts, each explained by SHAP. Every change is a new "
                    "version, adopted or rejected on validation results.")
+    explain_charts()
     versions()
     with st.expander("Model card"):
         cols = st.columns(2)
@@ -493,8 +497,7 @@ def documentation() -> None:
             cols[i % 2].markdown(f"**{r.field}**  \n{md_safe(r.value)}")
 
 
-# ---------- Explainability ----------
-def explainability() -> None:
+def explain_charts() -> None:
     a, b = st.columns(2)
     with a, st.container(border=True):
         card_head("Feature importance", "Mean |SHAP| · 20K test txns · colour = feature group")
@@ -705,4 +708,4 @@ def versions() -> None:
 
 # ---------- layout ----------
 view = st.segmented_control("View", VIEWS, key="view", on_change=keep, args=("view",), label_visibility="collapsed")
-{"Overview": overview, "Explainability": explainability, "Alerts": alerts, "Documentation": documentation}[view]()
+{"Overview": overview, "Insights": insights, "Alerts": alerts, "Documentation": documentation}[view]()

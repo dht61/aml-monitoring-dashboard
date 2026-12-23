@@ -4,7 +4,7 @@ from pathlib import Path
 from streamlit.testing.v1 import AppTest
 
 APP = str(Path(__file__).resolve().parents[1] / "app.py")
-CARDS = {"Model": "Documentation", "Top driver": "Explainability", "Highest-scoring alert": "Alerts"}
+CARDS = {"Status": "Insights", "Top driver": "Documentation", "Highest-scoring alert": "Alerts"}
 
 
 def ok(at):
