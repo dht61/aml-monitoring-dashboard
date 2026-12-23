@@ -36,21 +36,28 @@ One model (scikit-learn gradient boosting), changed one thing at a time:
 Split by day: 09-01 is history only, 09-02 to 09-05 train, 09-06 to 09-07 validation (early stopping and
 thresholds), 09-08 to 09-10 test (1,345,565 transfers, 1,495 laundering). Every feature uses only earlier data.
 
-At 300 alerts a day, the budget picked on validation (earlier LightGBM run; the Versions tab has the current
-numbers):
+Version decisions (validation PR-AUC decides; test is evidence):
 
-- Model: 328 alerts a day on test, 43.7% of laundering caught, 66.5% of alerts are laundering. PR-AUC 0.497
-  (0.491 on validation).
+- v1.0 baseline: adopted. Validation 0.517, test 0.493; 8 of 10 tests pass (calibration gap 19 pts; laundering
+  outside the named patterns is only 2% detected).
+- v1.1 72-hour windows: rejected. Drift fell (max feature PSI 1.56 to 1.23) but validation PR-AUC fell to 0.481,
+  more than the 0.01 allowed.
+- v1.2 parameter search: rejected. No grid setting beat the current one (0.33 to 0.41 vs 0.48).
+- v1.3 logistic regression: rejected. Validation 0.097; better calibrated (9 of 10 tests pass) but far weaker.
+
+v1.0 at 300 alerts a day, the budget picked on validation:
+
+- Model: 297 alerts a day on test, 41% of laundering caught, 69% of alerts are laundering. PR-AUC 0.493.
 - Rules (six scenarios tuned on the training days): 688 alerts a day, 2.5% caught, 1.8% of alerts are laundering.
   PR-AUC 0.020. Rule scores only take a few values, so they can't be cut at exactly 300.
 - Random ranking would give a PR-AUC of 0.001.
 
 Things a reviewer would push back on:
 
-- Every alert the model raised on test is an ACH payment. 87% of test-period laundering is ACH, which is a quirk
-  of the simulator, so payment format comes out as the top feature.
-- The "so far" counts (`s_in_sofar`, `s_out_sofar`) grow with time by construction and show as drift (PSI 0.6).
-  They should be windowed.
+- 87% of test-period laundering is ACH, a quirk of the simulator, so payment format comes out as the top feature.
+- The "so far" counts grow with time by construction and show as drift (max feature PSI 1.56). The windowed
+  version (v1.1) drifts less but ranks worse, so it was not adopted.
+- v1.2 and v1.3 were run on v1.1's windowed features; they should build on v1.0, the adopted version.
 - Synthetic labels, transfer-level rather than customer-level, one seed.
 
 ## Running
