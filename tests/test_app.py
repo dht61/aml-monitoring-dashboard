@@ -28,7 +28,7 @@ def test_app_runs_and_reacts():
     at.selectbox(key="alert").set_value("A-002").run()
     assert not at.exception, at.exception
     tabs = [t.label for t in at.tabs]
-    assert tabs[:3] == ["Overview", "Model", "Alerts"] and tabs[3].startswith("Control") and tabs[4] == "Versions", tabs
+    assert tabs == ["Overview", "Explain", "Versions"], tabs
     keys = {w.key for w in at.selectbox}
     if "report_run" in keys:
         runs = at.selectbox(key="report_run").options

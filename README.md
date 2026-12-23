@@ -7,16 +7,12 @@ is IBM's synthetic AML transactions (HI-Small, 5.08M transfers).
 
 ## Pages
 
-- **Overview**: alerts / day, detection rate, false positive rate, PR-AUC; detection by budget (the control);
-  alert outcomes; top drivers; status.
-- **Model**: how it works (ledger → features → model → score → threshold → explain → monitor → document);
-  SHAP feature importance and summary; what the graph features add.
-- **Alerts**: the alert queue; grounds for suspicion for the selected alert (red flags that fired, typologies it
-  matches); its SHAP breakdown.
-- **Control**: health checks with warn / breach limits; why 300 alerts a day; alert volume; score and feature
-  stability (PSI).
-- **Versions**: every version with its change, reason, results, tests and adopt / reject decision; the validation
-  report each run writes.
+- **Overview**: alerts / day, detection rate, false positive rate, PR-AUC; detection by budget; alert outcomes;
+  status (validation tests and monitoring checks against warn / breach limits).
+- **Explain**: how it works; SHAP summary; the alert queue; for the selected alert, the red flags that fired
+  (grounds for suspicion) and its SHAP score breakdown.
+- **Versions**: every version with its change, reason, results, tests and adopt / reject decision; what changed
+  vs the previous adopted version; the validation report each run writes.
 
 The sidebar sets the daily alert budget; every page follows it.
 

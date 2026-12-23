@@ -22,8 +22,6 @@ REPORTS = ROOT / "reports"
 MODEL = "#2a78d6"
 MODEL_PALE = "#b7d3f6"
 RULES = "#a3a29c"
-VIOLET = "#6250d6"
-GROUP_COLORS = {"Graph": "#eb6834", "Velocity": "#1baf7a", "Transaction": VIOLET}
 STATUS = {"ok": "#0ca30c", "warn": "#e09b00", "breach": "#d03b3b"}
 STATUS_TINT = {"ok": "rgba(12,163,12,0.07)", "warn": "rgba(250,178,25,0.12)", "breach": "rgba(208,59,59,0.09)"}
 ICON = {"ok": "✓", "warn": "!", "breach": "✕"}
@@ -100,7 +98,6 @@ queue = load("alert_queue")
 fdrift = load("feature_drift")
 dq = load("data_quality")
 card = load("model_card")
-variants = load_opt("validation_variants")
 vtests = load_opt("validation_tests")
 runs = load_opt("run_log")
 
@@ -330,21 +327,6 @@ def budget_chart(metric: str, budget: int, height: int) -> go.Figure:
     return style(fig, height, hover="x unified")
 
 
-def shap_bars(n: int, height: int) -> go.Figure:
-    s = sg.sort_values("rank").head(n)
-    share = sg.groupby("group").mean_abs_shap.sum() / sg.mean_abs_shap.sum()
-    fig = go.Figure()
-    for g, c in GROUP_COLORS.items():
-        t = s[s.group == g]
-        fig.add_bar(x=t.mean_abs_shap, y=t.label, orientation="h", name=f"{g} {share.get(g, 0):.0%}", marker_color=c,
-                    text=[f"{v:.2f}" for v in t.mean_abs_shap], textposition="outside", cliponaxis=False,
-                    hovertemplate=f"%{{y}}<br>{g} feature<br>mean |SHAP| %{{x:.3f}} log-odds<extra></extra>")
-    fig.update_yaxes(categoryorder="array", categoryarray=list(s.label)[::-1], showgrid=False)
-    fig.update_xaxes(showticklabels=False, range=[0, s.mean_abs_shap.max() * 1.18])
-    fig.update_layout(barmode="overlay")
-    return style(fig, height)
-
-
 # ---------- sidebar ----------
 if "budget" not in st.session_state:
     st.session_state.budget = DEFAULT_BUDGET
@@ -372,9 +354,8 @@ version = CARD.get("Version", "")
 st.markdown("## Transaction Monitoring")
 st.caption(f"Test {period(kpis.test_period)} · {short(N_TEST)} txns · {N_LAUND:,} laundering · model {version} · budget {budget:,}/day")
 
-flags = N_BREACH + N_WARN
-tabs = st.tabs(["Overview", "Model", "Alerts", f"Control ({flags})" if flags else "Control", "Versions"])
-n_val = int((~daily.period.str.startswith("Test")).sum())
+
+tabs = st.tabs(["Overview", "Explain", "Versions"])
 
 # ---------- Overview ----------
 with tabs[0]:
@@ -418,27 +399,20 @@ with tabs[0]:
             unsafe_allow_html=True,
         )
 
-    l2, r2 = st.columns(2)
-    with l2, st.container(border=True):
-        card_head("Top drivers", "Mean |SHAP|")
-        show(shap_bars(6, 250), "ov_shap")
-    with r2, st.container(border=True):
+    with st.container(border=True):
         failed = [] if vtests is None else [
-            dict(check=t.test, value="", ref="", status="breach", note=f"Failed validation · {t.result}")
+            dict(check=t.test, value="Failed", ref="", status="breach", note=t.result)
             for t in vtests.itertuples() if t.status == "fail"]
-        flagged = failed + sorted((c for c in CHECKS if c["status"] != "ok"), key=lambda c: c["status"] != "breach")
-        sub = (f"Validation {N_PASS}/{len(vtests)} passed · " if vtests is not None else "") + f"{N_BREACH} breach · {N_WARN} warning"
+        sub = (f"Validation tests {N_PASS}/{len(vtests)} passed · " if vtests is not None else "") + \
+            f"monitoring {N_BREACH} breach, {N_WARN} warning · limits illustrative"
         card_head("Status", sub)
-        if not flagged:
-            st.success("All checks within limits.")
-        st.markdown(f"<div class='fc-grid'>{check_cards(flagged, with_ref=False)}</div>", unsafe_allow_html=True)
+        st.markdown(f"<div class='fc-grid fc-checks'>{check_cards(failed + CHECKS)}</div>", unsafe_allow_html=True)
 
-# ---------- Model ----------
+# ---------- Explain ----------
 with tabs[1]:
     n_feat = int(ADOPTED.features) if ADOPTED is not None else len(sg)
     trees = f" · {int(ADOPTED.trees)} trees" if ADOPTED is not None and pd.notna(ADOPTED.get("trees")) else ""
     model_type = CARD.get("Model type", "LightGBM")
-    share = sg.groupby("group").mean_abs_shap.sum() / sg.mean_abs_shap.sum()
     steps = [
         ("Ledger", "sender, receiver, amount, time"),
         ("Features", f"{n_feat}: transaction, velocity, graph"),
@@ -455,12 +429,9 @@ with tabs[1]:
             f"<div class='s'><div class='k'>{i + 1}</div><div class='n'>{escape(n)}</div><div class='t'>{escape(v)}</div></div>"
             for i, (n, v) in enumerate(steps))
         st.markdown(f"<div class='fc-flow'>{html}</div>", unsafe_allow_html=True)
-    a, b, c3 = st.columns([1.1, 1.1, 0.8])
+    a, b = st.columns([1.2, 1])
     with a, st.container(border=True):
-        card_head("Feature importance", "Mean |SHAP| · 20K test txns")
-        show(shap_bars(12, 470), "mod_shap")
-    with b, st.container(border=True):
-        card_head("SHAP summary", "Dot = txn · darker = higher value")
+        card_head("SHAP summary", "Top features · dot = txn · darker = higher value")
         feats = list(dict.fromkeys(sp.feature))
         labels = {f_: sp.loc[sp.feature == f_, "label"].iloc[0] for f_ in feats}
         rng = np.random.default_rng(0)
@@ -482,52 +453,32 @@ with tabs[1]:
         fig.update_yaxes(tickvals=list(range(len(feats))), ticktext=[labels[f_] for f_ in feats][::-1], showgrid=False)
         fig.update_xaxes(title="SHAP value (log-odds)")
         show(style(fig, 470, legend=False), "mod_swarm")
-
-    with c3, st.container(border=True):
-        card_head("What the graph adds", "Graph features: PageRank, new payee, counterparties, pass-through")
-        st.metric("Share of model weight", pct(share.get("Graph", 0)), help="Graph features' share of total mean |SHAP|.")
-        if variants is None:
-            pending()
-        else:
-            v = variants.set_index("variant")
-            full_key = "Model" if "Model" in v.index else "Model, seed 0"
-            full, nog = float(v.loc[full_key, "test"]), float(v.loc["Without graph features", "test"])
-            st.metric("PR-AUC without them", f"{nog:.2f}", f"{nog - full:+.2f} vs full model",
-                      help="Retrained without the graph features: same data, same settings.")
-            d = pd.DataFrame({"name": ["Full model", "No graph", "Rules"],
-                              "v": [full, nog, float(v.loc["Rules engine", "test"])], "c": [MODEL, MODEL_PALE, RULES]})
-            fig = go.Figure(go.Bar(x=d.name, y=d.v, marker_color=d.c, text=[f"{x:.2f}" for x in d.v], textposition="outside",
-                                   cliponaxis=False, hovertemplate="%{x}: PR-AUC %{y:.3f}<extra></extra>"))
-            fig.update_yaxes(showticklabels=False, range=[0, d.v.max() * 1.25])
-            show(style(fig, 200, legend=False), "mod_graph")
-
-# ---------- Alerts ----------
-with tabs[2]:
-    q = queue.set_index("alert_id")
-    ids = list(q.index)
-    has_grounds = "grounds" in queue.columns
-    with st.container(border=True):
-        card_head("Alert queue", f"Sample of {len(q)} test alerts · select a row")
-        view = pd.DataFrame({
-            "Alert": ids,
-            "Time": q.time.to_numpy(),
-            "Amount": [f"${v:,.0f}" for v in q.amount_usd],
-            "Score": q.score.to_numpy(),
-            "Flags": [len(g) for g in q.grounds] if has_grounds else [0] * len(q),
-            "Top reason": q.reason_1.to_numpy(),
-            "Outcome": q.outcome.to_numpy(),
-        })
-        event = st.dataframe(
-            view, hide_index=True, height=240, on_select="rerun", selection_mode="single-row", key="queue",
-            column_config={"Score": st.column_config.ProgressColumn("Score", min_value=0.0, max_value=1.0, format="%.2f")},
-        )
-        try:
-            sel = event.selection.rows
-        except AttributeError:
-            sel = []
-        if sel and st.session_state.get("_qsel") != sel[0]:
-            st.session_state["_qsel"] = sel[0]
-            st.session_state["alert"] = ids[sel[0]]
+    with b:
+        q = queue.set_index("alert_id")
+        ids = list(q.index)
+        has_grounds = "grounds" in queue.columns
+        with st.container(border=True):
+            card_head("Alert queue", f"Sample of {len(q)} test alerts · select a row")
+            view = pd.DataFrame({
+                "Alert": ids,
+                "Time": q.time.to_numpy(),
+                "Amount": [f"${v:,.0f}" for v in q.amount_usd],
+                "Score": q.score.to_numpy(),
+                "Flags": [len(g) for g in q.grounds] if has_grounds else [0] * len(q),
+                "Top reason": q.reason_1.to_numpy(),
+                "Outcome": q.outcome.to_numpy(),
+            })
+            event = st.dataframe(
+                view, hide_index=True, height=430, on_select="rerun", selection_mode="single-row", key="queue",
+                column_config={"Score": st.column_config.ProgressColumn("Score", min_value=0.0, max_value=1.0, format="%.2f")},
+            )
+            try:
+                sel = event.selection.rows
+            except AttributeError:
+                sel = []
+            if sel and st.session_state.get("_qsel") != sel[0]:
+                st.session_state["_qsel"] = sel[0]
+                st.session_state["alert"] = ids[sel[0]]
     a, b = st.columns([1, 1.2])
     with a, st.container(border=True):
         card_head("Grounds for suspicion", "Red flags that fired, in plain words")
@@ -571,75 +522,9 @@ with tabs[2]:
         fig.update_xaxes(title=None, gridcolor=GRID)
         show(style(fig, 400, legend=False), "rev_wf")
 
-# ---------- Control ----------
-with tabs[3]:
-    with st.container(border=True):
-        card_head("Health checks", "Test vs limits · limits illustrative")
-        st.markdown(f"<div class='fc-grid fc-checks'>{check_cards(CHECKS)}</div>", unsafe_allow_html=True)
-    a, b = st.columns(2)
-    x = [day(d) for d in daily.date]
-    with a, st.container(border=True):
-        card_head("Budget selection", f"Validation · {DEFAULT_BUDGET}/day has the best F1")
-        s = op[op.method == "model"].sort_values("budget_per_day")
-        f1 = 2 * s.valid_precision * s.valid_recall / (s.valid_precision + s.valid_recall)
-        fig = go.Figure()
-        for y_, name, dash in ((s.valid_precision, "Precision", "dot"), (s.valid_recall, "Recall", "solid"), (f1, "F1", "solid")):
-            fig.add_scatter(x=s.budget_per_day, y=y_, name=name, mode="lines+markers",
-                            line=dict(color=MODEL if name != "F1" else "#0b0b0b", width=2.5 if name != "F1" else 2, dash=dash),
-                            marker=dict(size=5), hovertemplate=f"{name}: %{{y:.1%}}<extra></extra>")
-        best = s[s.budget_per_day == DEFAULT_BUDGET]
-        fig.add_scatter(x=best.budget_per_day, y=f1[best.index], mode="markers", showlegend=False, hoverinfo="skip",
-                        marker=dict(size=13, color="#0b0b0b", line=dict(color="white", width=2)))
-        fig.add_vline(x=DEFAULT_BUDGET, line=dict(color=INK_2, dash="dash", width=1))
-        fig.update_xaxes(type="log", tickvals=[5, 10, 30, 100, 300, 1000, 3000], title="Alerts / day (log)")
-        fig.update_yaxes(range=[0, 1.02], tickformat=".0%")
-        show(style(fig, 300, hover="x unified"), "thr_select")
-    with b, st.container(border=True):
-        card_head("Alert volume", f"Budget {DEFAULT_BUDGET} · shaded = validation")
-        fig = go.Figure()
-        for k, name, color in (("model_alerts", "Model", MODEL), ("rules_alerts", "Rules", RULES)):
-            fig.add_bar(x=x, y=daily[k], name=name, marker_color=color, text=[f"{v:,}" for v in daily[k]], textposition="outside",
-                        cliponaxis=False, hovertemplate=f"{name}: %{{y:,}} alerts<extra></extra>")
-        fig.add_hline(y=DEFAULT_BUDGET, line=dict(color=INK_2, dash="dash", width=1), annotation_text=f"budget {DEFAULT_BUDGET}",
-                      annotation_position="top left", annotation_font_color=INK_2)
-        if n_val:
-            fig.add_vrect(x0=-0.5, x1=n_val - 0.5, fillcolor="rgba(0,0,0,0.05)", line_width=0)
-        fig.update_layout(barmode="group")
-        fig.update_yaxes(range=[0, max(daily.model_alerts.max(), daily.rules_alerts.max()) * 1.2])
-        show(style(fig, 300, hover="x unified"), "mon_alerts")
-    a, b = st.columns(2)
-    with a, st.container(border=True):
-        card_head("Score stability", "PSI vs validation")
-        band_status = {"green": "ok", "amber": "warn", "red": "breach"}
-        fig = go.Figure()
-        fig.add_bar(x=x, y=daily.score_psi, marker_color=[STATUS[band_status.get(b_, "ok")] for b_ in daily.score_psi_band],
-                    text=[f"{v:.2f}" for v in daily.score_psi], textposition="outside", cliponaxis=False, showlegend=False,
-                    customdata=daily.transactions, hovertemplate="%{x}<br>PSI %{y:.3f}<br>%{customdata:,} txns<extra></extra>")
-        for v, label in ((LIMITS["psi"][0], "warn"), (LIMITS["psi"][1], "breach")):
-            fig.add_hline(y=v, line=dict(color=INK_2, dash="dash", width=1), annotation_text=f"{label} {v}",
-                          annotation_position="top right", annotation_font_color=INK_2)
-        fig.update_yaxes(range=[0, max(LIMITS["psi"][1] * 1.3, daily.score_psi.max() * 1.2)])
-        show(style(fig, 300, legend=False), "mon_psi")
-    with b, st.container(border=True):
-        card_head("Feature stability", "PSI vs validation · top features")
-        piv = fdrift.pivot_table(index="label", columns="date", values="psi", sort=False)
-        bands = fdrift.pivot_table(index="label", columns="date", values="band", aggfunc="first", sort=False)
-        zmap = {"green": 0, "amber": 1, "red": 2}
-        imap = {"green": "", "amber": " !", "red": " ✕"}
-        fig = go.Figure(go.Heatmap(
-            z=bands.map(zmap.get).to_numpy(), x=[day(d) for d in piv.columns], y=list(piv.index),
-            text=[[f"{v:.2f}{imap[bd]}" for v, bd in zip(rv, rb)] for rv, rb in zip(piv.to_numpy(), bands.to_numpy())],
-            texttemplate="%{text}", zmin=0, zmax=2, showscale=False, xgap=3, ygap=3,
-            colorscale=[[0, "#dcf1dc"], [0.33, "#dcf1dc"], [0.34, "#fdebbf"], [0.66, "#fdebbf"], [0.67, "#f5cccc"], [1, "#f5cccc"]],
-            hovertemplate="%{y}<br>%{x}: PSI %{text}<extra></extra>",
-        ))
-        fig.update_yaxes(autorange="reversed", showgrid=False)
-        fig.update_xaxes(side="top")
-        show(style(fig, 300, legend=False), "mon_fdrift")
-
 
 # ---------- Versions ----------
-with tabs[4]:
+with tabs[2]:
     if runs is None:
         pending()
     else:
@@ -652,7 +537,7 @@ with tabs[4]:
                 "Tests": [f"{p_}/{t_}" for p_, t_ in zip(runs.tests_passed, runs.tests_total)], "Decision": runs.decision,
             })
             st.dataframe(view, hide_index=True, column_config={"Why": st.column_config.TextColumn(width="large")})
-        a, b, c3 = st.columns(3)
+        a, b = st.columns(2)
         rx = list(runs.version)
         with a, st.container(border=True):
             card_head("PR-AUC by version", "Validation decides · test is evidence")
@@ -676,14 +561,6 @@ with tabs[4]:
                               annotation_position="top right", annotation_font_color=INK_2)
             fig.update_yaxes(range=[0, max(0.35, runs.max_feature_psi.max() * 1.25)])
             show(style(fig, 250, legend=False), "ver_psi")
-        with c3, st.container(border=True):
-            card_head("Tests passed by version", "Validation test register")
-            fig = go.Figure()
-            fig.add_bar(x=rx, y=runs.tests_passed, marker_color=MODEL, showlegend=False,
-                        text=[f"{p_}/{t_}" for p_, t_ in zip(runs.tests_passed, runs.tests_total)], textposition="outside",
-                        cliponaxis=False, hovertemplate="%{x}: %{y} passed<extra></extra>")
-            fig.update_yaxes(range=[0, runs.tests_total.max() * 1.2], showticklabels=False)
-            show(style(fig, 250, legend=False), "ver_tests")
         with st.container(border=True):
             card_head("Version detail")
             by_id = runs.set_index("run_id")
