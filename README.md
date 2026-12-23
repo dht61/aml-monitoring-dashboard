@@ -7,14 +7,17 @@ is IBM's synthetic AML transactions (HI-Small, 5.08M transfers).
 
 ## Pages
 
-- **Overview**: the headline numbers and the main charts (detection by budget, alert outcomes, top drivers, versions,
-  status); each chart's Details button opens the page behind it.
-- **Insights**: detection by budget; the threshold decision (validation precision / recall / F1 by budget); all
-  validation tests and monitoring checks against warn / breach limits.
-- **Alerts**: the alert queue; for the selected alert, the red flags that fired (grounds for suspicion) and its SHAP
-  score breakdown.
-- **Documentation**: how the model works; explainability (SHAP feature importance and summary); every version with its
-  change, reason, results, tests and adopt / reject decision; the validation report each run writes; the model card.
+Every page has the same layout: a row of four headline numbers, then a grid of cards of equal height.
+
+- **Overview**: alerts / day, detection rate, false positive rate, PR-AUC; the main charts (detection by budget,
+  alert outcomes, top drivers, versions, status). Each card's Details button opens the page behind it.
+- **Insights**: discrimination, calibration and stability. Detection by budget, the threshold decision (validation
+  precision / recall / F1), the validation test register and the monitoring checks.
+- **Alerts**: caught, missed, false positives, precision; the alert queue; for the selected alert, the red flags that
+  fired (grounds for suspicion) and its SHAP score breakdown.
+- **Documentation**: the live version and the two decision rules by version (validation PR-AUC, feature drift); the
+  version log; each version's change, reason, decision, tests and validation report; explainability (SHAP importance
+  and summary); how the model works and the model card.
 
 The sidebar sets the daily alert budget.
 

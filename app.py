@@ -6,6 +6,7 @@ into data/) and the validation reports (reports/*.md). Run with:  streamlit run 
 from __future__ import annotations
 
 import json
+from contextlib import contextmanager
 from html import escape
 from pathlib import Path
 
@@ -445,142 +446,115 @@ def threshold_chart(height: int) -> go.Figure:
     return style(fig, height, hover="x unified")
 
 
-# ---------- Overview: the main charts, each opens its detail page ----------
-def overview() -> None:
-    c = st.columns(4)
-    c[0].metric("Alerts / day", num(m_row.test_alerts_per_day),
-                f"{m_row.test_alerts_per_day - r_row.test_alerts_per_day:+,.0f} vs rules",
-                delta_color="inverse", border=True,
-                help=f"Test-period average. Rules: {num(r_row.test_alerts_per_day)}.")
-    c[1].metric("Detection rate", pct(m_row.recall), f"{(m_row.recall - r_row.recall) * 100:+.0f} pts vs rules",
-                border=True, help=f"Recall: share of laundering txns alerted. Rules: {pct(r_row.recall)}.")
-    fm, fr = fp_rate(m_row), fp_rate(r_row)
-    c[2].metric("False positive rate", pct(fm),
-                f"{(fm - fr) * 100:+.0f} pts vs rules" if not (pd.isna(fm) or pd.isna(fr)) else None,
-                delta_color="inverse", border=True, help=f"Share of alerts that are not laundering. Rules: {pct(fr)}.")
-    c[3].metric("PR-AUC", f"{kpis.model_pr_auc:.2f}",
-                f"{kpis.model_pr_auc / kpis.rules_pr_auc:.0f}× rules", border=True,
-                help=f"All thresholds. Rules {kpis.rules_pr_auc:.3f}, random {kpis.baseline_pr_auc:.4f}.")
+@contextmanager
+def panel(col, title: str, sub: str | None = None, link: tuple[str, str] | None = None):
+    """One card: bordered, same height as the others in its row, optional Details link to another page."""
+    with col, st.container(border=True, height="stretch"):
+        card_head(title, sub)
+        yield
+        if link:
+            details(*link)
 
-    left, right = st.columns([2, 1])
-    with left, st.container(border=True):
-        card_head("Detection rate by budget", "Test · dashed = selected")
-        show(budget_chart("recall", budget, 300), "ov_recall")
-        details("Insights", "performance")
-    with right, st.container(border=True):
-        card_head("Alert outcomes", "Test · model, rules in grey")
+
+def kpi_row(items: list[dict]) -> None:
+    for c_, it in zip(st.columns(len(items)), items):
+        c_.metric(it["label"], it["value"], it.get("delta"), delta_color=it.get("color", "normal"), border=True,
+                  help=it.get("help"))
+
+
+def section(title: str, sub: str) -> None:
+    st.markdown(f"#### {title}")
+    st.caption(sub)
+
+
+CHECK = {c_["check"]: c_ for c_ in CHECKS}
+
+
+# ---------- Overview: headline numbers and the main charts; each card opens its page ----------
+def overview() -> None:
+    fm, fr = fp_rate(m_row), fp_rate(r_row)
+    kpi_row([
+        dict(label="Alerts / day", value=num(m_row.test_alerts_per_day), color="inverse",
+             delta=f"{m_row.test_alerts_per_day - r_row.test_alerts_per_day:+,.0f} vs rules",
+             help=f"Test-period average. Rules: {num(r_row.test_alerts_per_day)}."),
+        dict(label="Detection rate", value=pct(m_row.recall), delta=f"{(m_row.recall - r_row.recall) * 100:+.0f} pts vs rules",
+             help=f"Share of laundering transfers alerted. Rules: {pct(r_row.recall)}."),
+        dict(label="False positive rate", value=pct(fm), color="inverse",
+             delta=f"{(fm - fr) * 100:+.0f} pts vs rules" if not (pd.isna(fm) or pd.isna(fr)) else None,
+             help=f"Share of alerts that are not laundering. Rules: {pct(fr)}."),
+        dict(label="PR-AUC", value=f"{kpis.model_pr_auc:.2f}", delta=f"{kpis.model_pr_auc / kpis.rules_pr_auc:.0f}× rules",
+             help=f"Ranking quality over all budgets. Rules {kpis.rules_pr_auc:.3f}, random {kpis.baseline_pr_auc:.4f}."),
+    ])
+    a, b = st.columns([2, 1])
+    with panel(a, "Detection rate by budget", "Test · model vs rules · dashed = selected", ("Insights", "performance")):
+        show(budget_chart("recall", budget, 320), "ov_recall")
+    with panel(b, "Alert outcomes", f"Test · {budget}/day · rules in grey", ("Alerts", "alerts")):
         outcomes_grid()
-        details("Alerts", "alerts")
     a, b, c3 = st.columns(3)
-    with a, st.container(border=True):
-        card_head("Top drivers", "Mean |SHAP|")
-        show(shap_bars(6, 260), "ov_shap")
-        details("Documentation", "explain")
-    with b, st.container(border=True):
-        card_head("Versions", "Validation PR-AUC · blue = adopted")
+    with panel(a, "Top drivers", "Mean |SHAP|", ("Documentation", "explain")):
+        show(shap_bars(6, 250), "ov_shap")
+    with panel(b, "Versions", "Validation PR-AUC · blue = adopted", ("Documentation", "versions")):
         if runs is None:
             pending()
         else:
-            show(version_chart(260), "ov_versions")
-        details("Documentation", "versions")
-    with c3, st.container(border=True):
+            show(version_chart(250), "ov_versions")
+    with panel(c3, "Status", (f"Tests {N_PASS}/{len(vtests)} passed · " if vtests is not None else "") +
+               f"{N_BREACH} breach, {N_WARN} warning", ("Insights", "status")):
         flagged = [c_ for c_ in status_items() if c_["status"] != "ok"]
-        card_head("Status", (f"Tests {N_PASS}/{len(vtests)} passed · " if vtests is not None else "") +
-                  f"{N_BREACH} breach, {N_WARN} warning")
         if not flagged:
             st.success("All checks within limits.")
         st.markdown(f"<div class='fc-grid'>{check_cards(flagged[:4], with_ref=False)}</div>", unsafe_allow_html=True)
-        details("Insights", "status")
 
 
-# ---------- Insights: performance, the threshold decision, monitoring ----------
+# ---------- Insights: discrimination, calibration, stability, and the checks behind them ----------
 def insights() -> None:
-    a, b = st.columns(2)
-    with a, st.container(border=True):
-        card_head("Detection rate by budget", "Test · model vs rules · dashed = selected")
+    peak, cal, fpsi = CHECK["Peak alert volume"], CHECK["Calibration gap"], CHECK["Feature PSI"]
+    kpi_row([
+        dict(label="Test PR-AUC", value=f"{kpis.model_pr_auc:.3f}", delta=f"{kpis.model_pr_auc - kpis.valid_pr_auc:+.3f} vs validation",
+             help="Out-of-time check: the test days were never used to choose anything."),
+        dict(label="Calibration gap", value=cal["value"], delta=cal["status"], color="off",
+             help="Worst gap between predicted and observed laundering rate, in score bands with 100+ transfers."),
+        dict(label="Max feature PSI", value=fpsi["value"], delta=fpsi["status"], color="off",
+             help="Largest shift of a feature on a test day vs validation. Under 0.1 stable, over 0.25 breach."),
+        dict(label="Peak alerts / day", value=peak["value"], delta=f"budget {DEFAULT_BUDGET}", color="off",
+             help="Busiest test day against the daily budget."),
+    ])
+    a, b = st.columns([2, 1])
+    with panel(a, "Detection rate by budget", "Test · model vs rules · dashed = selected"):
         show(budget_chart("recall", budget, 320), "in_recall")
-    with b, st.container(border=True):
-        card_head("Threshold decision", f"Validation · {DEFAULT_BUDGET}/day has the best F1, so it is the default")
+    with panel(b, "Threshold decision", f"Validation · best F1 at {DEFAULT_BUDGET}/day, so that is the default"):
         show(threshold_chart(320), "in_threshold")
-    with st.container(border=True):
-        card_head("Status", (f"Validation tests {N_PASS}/{len(vtests)} passed · " if vtests is not None else "") +
-                  f"monitoring {N_BREACH} breach, {N_WARN} warning · limits illustrative")
-        st.markdown(f"<div class='fc-grid fc-checks'>{check_cards(status_items())}</div>", unsafe_allow_html=True)
-
-
-# ---------- Documentation ----------
-def documentation() -> None:
-    n_feat = int(ADOPTED.features) if ADOPTED is not None else len(sg)
-    trees = f" · {int(ADOPTED.trees)} trees" if ADOPTED is not None and pd.notna(ADOPTED.get("trees")) else ""
-    model_type = CARD.get("Model type", "LightGBM")
-    steps = [
-        ("Ledger", "sender, receiver, amount, time"),
-        ("Features", f"{n_feat}: transaction, velocity, graph"),
-        ("Model", f"{model_type}{trees}"),
-        ("Score", "probability per txn"),
-        ("Threshold", f"{DEFAULT_BUDGET} alerts/day"),
-        ("Explain", "SHAP per alert"),
-        ("Monitor", f"{len(CHECKS)} checks"),
-        ("Document", f"{len(runs)} versions logged" if runs is not None else "version log"),
-    ]
-    with st.container(border=True):
-        card_head("How it works")
-        html = "<div class='a'>→</div>".join(
-            f"<div class='s'><div class='k'>{i + 1}</div><div class='n'>{escape(n)}</div><div class='t'>{escape(v)}</div></div>"
-            for i, (n, v) in enumerate(steps))
-        st.markdown(f"<div class='fc-flow'>{html}</div>", unsafe_allow_html=True)
-        st.caption(f"Each transfer gets {n_feat} features built only from earlier ledger data. {model_type} turns them into a "
-                   f"probability; the top {DEFAULT_BUDGET} a day become alerts, each explained by SHAP. Every change is a new "
-                   "version, adopted or rejected on validation results.")
-    explain_charts()
-    versions()
-    with st.expander("Model card"):
-        cols = st.columns(2)
-        for i, r in enumerate(card.itertuples()):
-            cols[i % 2].markdown(f"**{r.field}**  \n{md_safe(r.value)}")
-
-
-def explain_charts() -> None:
     a, b = st.columns(2)
-    with a, st.container(border=True):
-        card_head("Feature importance", "Mean |SHAP| · 20K test txns · colour = feature group")
-        show(shap_bars(12, 470), "exp_bars")
-    with b, st.container(border=True):
-        card_head("SHAP summary", "Dot = txn · darker = higher value · log-odds")
-        feats = list(dict.fromkeys(sp.feature))
-        labels = {f_: sp.loc[sp.feature == f_, "label"].iloc[0] for f_ in feats}
-        rng = np.random.default_rng(0)
-        lim = float(np.nanquantile(sp.shap.abs(), 0.995))
-        fig = go.Figure()
-        for i, f_ in enumerate(feats):
-            t = sp[sp.feature == f_]
-            y = (len(feats) - 1 - i) + rng.uniform(-0.3, 0.3, len(t))
-            has = t.value_pct.notna().to_numpy()
-            fig.add_scatter(x=t.shap.to_numpy()[has].clip(-lim, lim), y=y[has], mode="markers", showlegend=False,
-                            marker=dict(size=5, color=t.value_pct.to_numpy()[has], cmin=0, cmax=1,
-                                        colorscale=[[0, "#cde2fb"], [1, "#0d366b"]], showscale=(i == 0),
-                                        colorbar=dict(title="Value", tickvals=[0, 1], ticktext=["low", "high"], thickness=10, len=0.5)),
-                            hovertemplate=f"{labels[f_]}<br>SHAP %{{x:+.2f}}<extra></extra>")
-            if (~has).any():
-                fig.add_scatter(x=t.shap.to_numpy()[~has].clip(-lim, lim), y=y[~has], mode="markers", showlegend=False,
-                                marker=dict(size=5, color="#c3c2b7"), hovertemplate=f"{labels[f_]}<br>SHAP %{{x:+.2f}} (no value)<extra></extra>")
-        fig.add_vline(x=0, line=dict(color=INK_2, dash="dash", width=1))
-        fig.update_yaxes(tickvals=list(range(len(feats))), ticktext=[labels[f_] for f_ in feats][::-1], showgrid=False)
-        fig.update_xaxes(title="SHAP value (log-odds)")
-        show(style(fig, 470, legend=False), "mod_swarm")
+    with panel(a, "Validation tests", f"{N_PASS}/{len(vtests)} passed · criteria illustrative" if vtests is not None else "Validation tests"):
+        if vtests is None:
+            pending()
+        else:
+            items = [dict(check=t.test, value=t.result, ref="", status="ok" if t.status == "pass" else "breach", note="")
+                     for t in vtests.itertuples()]
+            st.markdown(f"<div class='fc-grid fc-checks'>{check_cards(items, with_ref=False)}</div>", unsafe_allow_html=True)
+    with panel(b, "Monitoring checks", f"{N_BREACH} breach, {N_WARN} warning · limits illustrative"):
+        st.markdown(f"<div class='fc-grid fc-checks'>{check_cards(CHECKS)}</div>", unsafe_allow_html=True)
 
 
-# ---------- Alerts ----------
+# ---------- Alerts: the queue and why each alert fired ----------
 def alerts() -> None:
+    fm, fr = fp_rate(m_row), fp_rate(r_row)
+    kpi_row([
+        dict(label="Caught", value=num(m_row.caught), delta=f"{m_row.caught - r_row.caught:+,.0f} vs rules",
+             help=f"Laundering transfers alerted on the test days at {budget}/day. Rules: {num(r_row.caught)}."),
+        dict(label="Missed", value=num(m_row.missed), delta=f"{m_row.missed - r_row.missed:+,.0f} vs rules", color="inverse",
+             help=f"Laundering transfers not alerted. Rules: {num(r_row.missed)}."),
+        dict(label="False positives", value=num(m_row.false_alarms), color="inverse",
+             delta=f"{m_row.false_alarms - r_row.false_alarms:+,.0f} vs rules", help=f"Rules: {num(r_row.false_alarms)}."),
+        dict(label="Alert precision", value=pct(1 - fm) if not pd.isna(fm) else "—",
+             delta=f"{((1 - fm) - (1 - fr)) * 100:+.0f} pts vs rules" if not (pd.isna(fm) or pd.isna(fr)) else None,
+             help="Share of alerts that are laundering."),
+    ])
     q = queue.set_index("alert_id")
     ids = list(q.index)
     has_grounds = "grounds" in queue.columns
-    left, right = st.columns([1, 2])
-    with left, st.container(border=True):
-        card_head("Alert outcomes", f"Test · {budget}/day · model, rules in grey")
-        outcomes_grid()
-    with right, st.container(border=True):
-        card_head("Alert queue", f"Sample of {len(q)} test alerts · select a row")
+    a, b = st.columns([2, 1])
+    with panel(a, "Alert queue", f"Sample of {len(q)} test alerts · select a row"):
         view = pd.DataFrame({
             "Alert": ids,
             "Time": q.time.to_numpy(),
@@ -591,7 +565,7 @@ def alerts() -> None:
             "Outcome": q.outcome.to_numpy(),
         })
         event = st.dataframe(
-            view, hide_index=True, height=300, on_select="rerun", selection_mode="single-row", key="queue",
+            view, hide_index=True, height=330, on_select="rerun", selection_mode="single-row", key="queue",
             column_config={"Score": st.column_config.ProgressColumn("Score", min_value=0.0, max_value=1.0, format="%.2f")},
         )
         try:
@@ -601,9 +575,7 @@ def alerts() -> None:
         if sel and st.session_state.get("_qsel") != sel[0]:
             st.session_state["_qsel"] = sel[0]
             st.session_state["alert"] = ids[sel[0]]
-    a, b = st.columns([1, 1.2])
-    with a, st.container(border=True):
-        card_head("Grounds for suspicion", "Red flags that fired, in plain words")
+    with panel(b, "Grounds for suspicion", "Red flags that fired, in plain words"):
         alert = st.selectbox("Alert", ids, key="alert", label_visibility="collapsed",
                              format_func=lambda a_: f"{a_} · ${q.loc[a_, 'amount_usd']:,.0f} · score {q.loc[a_, 'score']:.2f}")
         qa = q.loc[alert]
@@ -624,8 +596,7 @@ def alerts() -> None:
             st.markdown(f"<ul class='fc-grounds'>{items}</ul>", unsafe_allow_html=True)
         truth = qa["outcome"] + (f" · {qa['typology']}" if qa["typology"] and qa["typology"] != "—" else "")
         st.caption(f"Ground truth (synthetic): {truth}")
-    with b, st.container(border=True):
-        card_head("Score breakdown", "SHAP contribution to the score (log-odds)")
+    with panel(st.container(), "Score breakdown", "SHAP contribution of each feature to the selected alert's score (log-odds)"):
         s = sl[sl.alert_id == alert].sort_values("rank")
         base, fin = float(s.base_value.iloc[0]), float(s.score_logit.iloc[0])
         names = [f"{lab}: {value_text(f_, v)}" if value_text(f_, v) else lab for f_, lab, v in zip(s.feature, s.label, s.value)]
@@ -642,115 +613,185 @@ def alerts() -> None:
                       annotation_text=f"base {base:.1f}", annotation_position="top", annotation_font_color=INK_2)
         fig.update_yaxes(autorange="reversed", showgrid=False)
         fig.update_xaxes(title=None, gridcolor=GRID)
-        show(style(fig, 400, legend=False), "rev_wf")
+        show(style(fig, 330, legend=False), "rev_wf")
+
+
+# ---------- Documentation: versions (control), explainability, how the model works ----------
+def documentation() -> None:
+    if runs is not None and ADOPTED is not None:
+        n_ad = int((runs.decision == "Adopted").sum())
+        kpi_row([
+            dict(label="Live version", value=str(ADOPTED.version), help=str(ADOPTED.change)),
+            dict(label="Versions tested", value=str(len(runs)), delta=f"{n_ad} adopted, {len(runs) - n_ad} rejected", color="off"),
+            dict(label="Live validation PR-AUC", value=f"{ADOPTED.valid_pr_auc:.3f}", help="The number that decides versions."),
+            dict(label="Live tests passed", value=f"{int(ADOPTED.tests_passed)}/{int(ADOPTED.tests_total)}"),
+        ])
+    section("Versions", "One change per version. A version goes live only if validation PR-AUC holds and feature drift "
+                        "doesn't get worse; the test days are never used to decide.")
+    versions()
+    section("Explainability", "Exact SHAP values: each feature's push on the score, in log-odds. They add up to the score.")
+    explain_charts()
+    section("Model", "What the model is and how a transfer becomes an alert.")
+    how_it_works()
+
+
+def how_it_works() -> None:
+    n_feat = int(ADOPTED.features) if ADOPTED is not None else len(sg)
+    trees = f" · {int(ADOPTED.trees)} trees" if ADOPTED is not None and pd.notna(ADOPTED.get("trees")) else ""
+    model_type = CARD.get("Model type", "LightGBM")
+    steps = [
+        ("Ledger", "sender, receiver, amount, time"),
+        ("Features", f"{n_feat}: transaction, velocity, graph"),
+        ("Model", f"{model_type}{trees}"),
+        ("Score", "probability per txn"),
+        ("Threshold", f"{DEFAULT_BUDGET} alerts/day"),
+        ("Explain", "SHAP per alert"),
+        ("Monitor", f"{len(CHECKS)} checks"),
+        ("Document", f"{len(runs)} versions logged" if runs is not None else "version log"),
+    ]
+    with st.container(border=True):
+        html = "<div class='a'>→</div>".join(
+            f"<div class='s'><div class='k'>{i + 1}</div><div class='n'>{escape(n)}</div><div class='t'>{escape(v)}</div></div>"
+            for i, (n, v) in enumerate(steps))
+        st.markdown(f"<div class='fc-flow'>{html}</div>", unsafe_allow_html=True)
+    with st.expander("Model card"):
+        cols = st.columns(2)
+        for i, r in enumerate(card.itertuples()):
+            cols[i % 2].markdown(f"**{r.field}**  \n{md_safe(r.value)}")
+
+
+def explain_charts() -> None:
+    a, b = st.columns(2)
+    with panel(a, "Feature importance", "Mean |SHAP| · 20K test txns · colour = feature group"):
+        show(shap_bars(12, 420), "exp_bars")
+    with panel(b, "SHAP summary", "Dot = txn · darker = higher value"):
+        feats = list(dict.fromkeys(sp.feature))
+        labels = {f_: sp.loc[sp.feature == f_, "label"].iloc[0] for f_ in feats}
+        rng = np.random.default_rng(0)
+        lim = float(np.nanquantile(sp.shap.abs(), 0.995))
+        fig = go.Figure()
+        for i, f_ in enumerate(feats):
+            t = sp[sp.feature == f_]
+            y = (len(feats) - 1 - i) + rng.uniform(-0.3, 0.3, len(t))
+            has = t.value_pct.notna().to_numpy()
+            fig.add_scatter(x=t.shap.to_numpy()[has].clip(-lim, lim), y=y[has], mode="markers", showlegend=False,
+                            marker=dict(size=5, color=t.value_pct.to_numpy()[has], cmin=0, cmax=1,
+                                        colorscale=[[0, "#cde2fb"], [1, "#0d366b"]], showscale=(i == 0),
+                                        colorbar=dict(title="Value", tickvals=[0, 1], ticktext=["low", "high"], thickness=10, len=0.5)),
+                            hovertemplate=f"{labels[f_]}<br>SHAP %{{x:+.2f}}<extra></extra>")
+            if (~has).any():
+                fig.add_scatter(x=t.shap.to_numpy()[~has].clip(-lim, lim), y=y[~has], mode="markers", showlegend=False,
+                                marker=dict(size=5, color="#c3c2b7"), hovertemplate=f"{labels[f_]}<br>SHAP %{{x:+.2f}} (no value)<extra></extra>")
+        fig.add_vline(x=0, line=dict(color=INK_2, dash="dash", width=1))
+        fig.update_yaxes(tickvals=list(range(len(feats))), ticktext=[labels[f_] for f_ in feats][::-1], showgrid=False)
+        fig.update_xaxes(title="SHAP value (log-odds)")
+        show(style(fig, 420, legend=False), "mod_swarm")
 
 
 def versions() -> None:
     if runs is None:
         pending()
-    else:
-        with st.container(border=True):
-            card_head("Version log", "One change per version · decisions on validation and drift, never on test")
-            view = pd.DataFrame({
-                "Version": runs.version, "Model": runs.get("model", pd.Series([""] * len(runs))), "Change": runs.change, "Why": runs.reason,
-                "Val PR-AUC": runs.valid_pr_auc.round(3), "Test PR-AUC": runs.test_pr_auc.round(3),
-                "Detection": [pct(v) for v in runs.detection], "Max feature PSI": runs.max_feature_psi.round(2),
-                "Tests": [f"{p_}/{t_}" for p_, t_ in zip(runs.tests_passed, runs.tests_total)], "Decision": runs.decision,
-            })
-            st.dataframe(view, hide_index=True, column_config={"Why": st.column_config.TextColumn(width="large")})
-        a, b = st.columns(2)
-        rx = list(runs.version)
-        with a, st.container(border=True):
-            card_head("PR-AUC by version", "Validation decides · test is evidence")
-            fig = go.Figure()
-            fig.add_scatter(x=rx, y=runs.valid_pr_auc, name="Validation", mode="lines+markers", line=dict(color=RULES, width=2),
-                            marker=dict(size=9), hovertemplate="%{x}: validation %{y:.3f}<extra></extra>")
-            fig.add_scatter(x=rx, y=runs.test_pr_auc, name="Test", mode="lines+markers", line=dict(color=MODEL, width=2.5),
-                            marker=dict(size=9), hovertemplate="%{x}: test %{y:.3f}<extra></extra>")
-            lo, hi = min(runs.valid_pr_auc.min(), runs.test_pr_auc.min()), max(runs.valid_pr_auc.max(), runs.test_pr_auc.max())
-            fig.update_yaxes(range=[lo - 0.05, hi + 0.05])
-            show(style(fig, 250, hover="x unified"), "ver_auc")
-        with b, st.container(border=True):
-            card_head("Feature drift by version", "Largest feature PSI on the test days")
-            fig = go.Figure()
-            fig.add_bar(x=rx, y=runs.max_feature_psi, showlegend=False,
-                        marker_color=[STATUS[grade(v, LIMITS["psi"])] for v in runs.max_feature_psi],
-                        text=[f"{v:.2f}" for v in runs.max_feature_psi], textposition="outside", cliponaxis=False,
-                        customdata=runs.max_feature_psi_name, hovertemplate="%{x}: %{y:.2f}<br>%{customdata}<extra></extra>")
-            for v, label in ((LIMITS["psi"][0], "warn"), (LIMITS["psi"][1], "breach")):
-                fig.add_hline(y=v, line=dict(color=INK_2, dash="dash", width=1), annotation_text=f"{label} {v}",
-                              annotation_position="top right", annotation_font_color=INK_2)
-            fig.update_yaxes(range=[0, max(0.35, runs.max_feature_psi.max() * 1.25)])
-            show(style(fig, 250, legend=False), "ver_psi")
-        with st.container(border=True):
-            card_head("Version detail")
-            by_id = runs.set_index("run_id")
-            rid = st.selectbox("Run", list(runs.run_id)[::-1], key="report_run", label_visibility="collapsed",
-                               format_func=lambda r_: f"{by_id.loc[r_, 'version']} · {by_id.loc[r_, 'decision']} · {r_}")
-            rr = by_id.loc[rid]
-            l, r = st.columns([1.5, 1])
-            with l:
-                colour = STATUS["ok"] if rr["decision"] == "Adopted" else STATUS["breach"]
-                st.markdown(
-                    f"<div class='fc-chk' style='border-color:{colour}; margin-bottom:8px'>"
-                    f"<div class='n'>{escape(rr['version'])} · <span style='color:{colour}'>{escape(rr['decision'])}</span></div>"
-                    f"<div class='note'><b>Change</b> {escape(rr['change'])}<br><b>Why</b> {escape(rr['reason'])}"
-                    f"<br><b>Decision</b> {escape(rr['decision_note'])}</div></div>", unsafe_allow_html=True)
-                pos = list(runs.run_id).index(rid)
-                earlier = runs.iloc[:pos]
-                earlier = earlier[earlier.decision == "Adopted"]
-                pv = earlier.iloc[-1] if len(earlier) else None
-                changes = []
-                if pv is None:
-                    changes.append(("Baseline", f"{rr.get('model', '')}, {len(rr.get('feature_list') or [])} features"))
+        return
+    rx = list(runs.version)
+    a, b = st.columns(2)
+    with panel(a, "Rule 1: validation PR-AUC", "Must not fall below the live version · test shown as evidence"):
+        fig = go.Figure()
+        fig.add_scatter(x=rx, y=runs.valid_pr_auc, name="Validation (decides)", mode="lines+markers",
+                        line=dict(color=MODEL, width=2.5), marker=dict(size=10, color=[MODEL if d == "Adopted" else RULES for d in runs.decision]),
+                        customdata=runs.decision, hovertemplate="%{x}: validation %{y:.3f} · %{customdata}<extra></extra>")
+        fig.add_scatter(x=rx, y=runs.test_pr_auc, name="Test (evidence)", mode="lines+markers", line=dict(color=RULES, width=2, dash="dot"),
+                        marker=dict(size=7), hovertemplate="%{x}: test %{y:.3f}<extra></extra>")
+        fig.update_yaxes(range=[0, max(runs.valid_pr_auc.max(), runs.test_pr_auc.max()) * 1.2])
+        show(style(fig, 260, hover="x unified"), "ver_auc")
+    with panel(b, "Rule 2: feature drift", "Largest feature PSI on the test days · must not get worse"):
+        fig = go.Figure()
+        fig.add_bar(x=rx, y=runs.max_feature_psi, showlegend=False,
+                    marker_color=[STATUS[grade(v, LIMITS["psi"])] for v in runs.max_feature_psi],
+                    text=[f"{v:.2f}" for v in runs.max_feature_psi], textposition="outside", cliponaxis=False,
+                    customdata=runs.max_feature_psi_name, hovertemplate="%{x}: %{y:.2f}<br>%{customdata}<extra></extra>")
+        for v, label in ((LIMITS["psi"][0], "warn"), (LIMITS["psi"][1], "breach")):
+            fig.add_hline(y=v, line=dict(color=INK_2, dash="dash", width=1), annotation_text=f"{label} {v}",
+                          annotation_position="top right", annotation_font_color=INK_2)
+        fig.update_yaxes(range=[0, max(0.35, runs.max_feature_psi.max() * 1.25)])
+        show(style(fig, 260, legend=False), "ver_psi")
+    with st.container(border=True):
+        card_head("Version log", "Every version, its change, results and decision")
+        view = pd.DataFrame({
+            "Version": runs.version, "Model": runs.get("model", pd.Series([""] * len(runs))), "Change": runs.change,
+            "Val PR-AUC": runs.valid_pr_auc.round(3), "Test PR-AUC": runs.test_pr_auc.round(3),
+            "Max feature PSI": runs.max_feature_psi.round(2),
+            "Tests": [f"{p_}/{t_}" for p_, t_ in zip(runs.tests_passed, runs.tests_total)], "Decision": runs.decision,
+        })
+        st.dataframe(view, hide_index=True, column_config={"Change": st.column_config.TextColumn(width="large")})
+    with st.container(border=True):
+        card_head("Version detail", "Pick a version: what changed, why, the decision, its tests and report")
+        by_id = runs.set_index("run_id")
+        rid = st.selectbox("Run", list(runs.run_id)[::-1], key="report_run", label_visibility="collapsed",
+                           format_func=lambda r_: f"{by_id.loc[r_, 'version']} · {by_id.loc[r_, 'decision']} · {r_}")
+        rr = by_id.loc[rid]
+        l, r = st.columns([1.5, 1])
+        with l:
+            colour = STATUS["ok"] if rr["decision"] == "Adopted" else STATUS["breach"]
+            st.markdown(
+                f"<div class='fc-chk' style='border-color:{colour}; margin-bottom:8px'>"
+                f"<div class='n'>{escape(rr['version'])} · <span style='color:{colour}'>{escape(rr['decision'])}</span></div>"
+                f"<div class='note'><b>Change</b> {escape(rr['change'])}<br><b>Why</b> {escape(rr['reason'])}"
+                f"<br><b>Decision</b> {escape(rr['decision_note'])}</div></div>", unsafe_allow_html=True)
+            pos = list(runs.run_id).index(rid)
+            earlier = runs.iloc[:pos]
+            earlier = earlier[earlier.decision == "Adopted"]
+            pv = earlier.iloc[-1] if len(earlier) else None
+            changes = []
+            if pv is None:
+                changes.append(("Baseline", f"{rr.get('model', '')}, {len(rr.get('feature_list') or [])} features"))
+            else:
+                if rr.get("model") != pv.get("model"):
+                    changes.append(("Model", f"{pv.get('model')} → {rr.get('model')}"))
                 else:
-                    if rr.get("model") != pv.get("model"):
-                        changes.append(("Model", f"{pv.get('model')} → {rr.get('model')}"))
-                    else:
-                        p0, p1 = pv.get("params") or {}, rr.get("params") or {}
-                        for k in sorted(set(p0) | set(p1)):
-                            if p0.get(k) != p1.get(k):
-                                changes.append(("Parameter", f"{k} {p0.get(k, '—')} → {p1.get(k, '—')}"))
-                    f0, f1 = set(pv.get("feature_list") or []), set(rr.get("feature_list") or [])
-                    if f1 - f0:
-                        changes.append(("Added", ", ".join(FEATURE_NAMES.get(f, f) for f in sorted(f1 - f0))))
-                    if f0 - f1:
-                        changes.append(("Removed", ", ".join(FEATURE_NAMES.get(f, f) for f in sorted(f0 - f1))))
-                if changes:
-                    st.markdown("**What changed**" + (f" vs {pv['version']}" if pv is not None else ""))
-                    st.markdown("<ul class='fc-grounds'>" + "".join(
-                        f"<li><span class='i'>{escape(k)}</span>{escape(str(v))}</li>" for k, v in changes) + "</ul>",
-                        unsafe_allow_html=True)
-                tl = rr.get("tests")
-                if isinstance(tl, list) and tl:
-                    items = [dict(check=t["test"], value=t["result"], ref="", status="ok" if t["status"] == "pass" else "breach",
-                                  note="") for t in tl]
-                    st.markdown(f"<div class='fc-grid fc-checks'>{check_cards(items, with_ref=False)}</div>", unsafe_allow_html=True)
-            with r:
-                srch = rr.get("search")
-                if isinstance(srch, list) and srch:
-                    d = pd.DataFrame(srch)
-                    d["setting"] = [f"lr {a:g} · {b} leaves · min {c}" for a, b, c in
-                                    zip(d.learning_rate, d.max_leaf_nodes, d.min_samples_leaf)]
-                    st.markdown("**Parameter search** (validation PR-AUC)")
-                    fig = go.Figure(go.Bar(
-                        y=d.setting, x=d.valid_pr_auc, orientation="h",
-                        marker_color=[MODEL if c_ else MODEL_PALE for c_ in d.chosen],
-                        text=[f"{v:.3f}" + (" chosen" if c_ else "") for v, c_ in zip(d.valid_pr_auc, d.chosen)],
-                        textposition="outside", cliponaxis=False, customdata=d.trees,
-                        hovertemplate="%{y}<br>%{x:.3f} with %{customdata} trees<extra></extra>"))
-                    fig.update_yaxes(autorange="reversed", showgrid=False)
-                    fig.update_xaxes(range=[0, d.valid_pr_auc.max() * 1.3], showticklabels=False)
-                    show(style(fig, 230, legend=False), f"ver_search_{rid}")
-                path = REPORTS / f"{rid}.md"
-                if path.exists():
-                    text = path.read_text()
-                    st.download_button("Download validation report (.md)", text, file_name=f"validation_report_{rid}.md",
-                                       mime="text/markdown")
-                    with st.expander("Read the report"):
-                        st.markdown(md_safe(text))
-                else:
-                    st.caption("Report file not found.")
+                    p0, p1 = pv.get("params") or {}, rr.get("params") or {}
+                    for k in sorted(set(p0) | set(p1)):
+                        if p0.get(k) != p1.get(k):
+                            changes.append(("Parameter", f"{k} {p0.get(k, '—')} → {p1.get(k, '—')}"))
+                f0, f1 = set(pv.get("feature_list") or []), set(rr.get("feature_list") or [])
+                if f1 - f0:
+                    changes.append(("Added", ", ".join(FEATURE_NAMES.get(f, f) for f in sorted(f1 - f0))))
+                if f0 - f1:
+                    changes.append(("Removed", ", ".join(FEATURE_NAMES.get(f, f) for f in sorted(f0 - f1))))
+            if changes:
+                st.markdown("**What changed**" + (f" vs {pv['version']}" if pv is not None else ""))
+                st.markdown("<ul class='fc-grounds'>" + "".join(
+                    f"<li><span class='i'>{escape(k)}</span>{escape(str(v))}</li>" for k, v in changes) + "</ul>",
+                    unsafe_allow_html=True)
+            tl = rr.get("tests")
+            if isinstance(tl, list) and tl:
+                items = [dict(check=t["test"], value=t["result"], ref="", status="ok" if t["status"] == "pass" else "breach",
+                              note="") for t in tl]
+                st.markdown(f"<div class='fc-grid fc-checks'>{check_cards(items, with_ref=False)}</div>", unsafe_allow_html=True)
+        with r:
+            srch = rr.get("search")
+            if isinstance(srch, list) and srch:
+                d = pd.DataFrame(srch)
+                d["setting"] = [f"lr {a:g} · {b} leaves · min {c}" for a, b, c in
+                                zip(d.learning_rate, d.max_leaf_nodes, d.min_samples_leaf)]
+                st.markdown("**Parameter search** (validation PR-AUC)")
+                fig = go.Figure(go.Bar(
+                    y=d.setting, x=d.valid_pr_auc, orientation="h",
+                    marker_color=[MODEL if c_ else MODEL_PALE for c_ in d.chosen],
+                    text=[f"{v:.3f}" + (" chosen" if c_ else "") for v, c_ in zip(d.valid_pr_auc, d.chosen)],
+                    textposition="outside", cliponaxis=False, customdata=d.trees,
+                    hovertemplate="%{y}<br>%{x:.3f} with %{customdata} trees<extra></extra>"))
+                fig.update_yaxes(autorange="reversed", showgrid=False)
+                fig.update_xaxes(range=[0, d.valid_pr_auc.max() * 1.3], showticklabels=False)
+                show(style(fig, 230, legend=False), f"ver_search_{rid}")
+            path = REPORTS / f"{rid}.md"
+            if path.exists():
+                text = path.read_text()
+                st.download_button("Download validation report (.md)", text, file_name=f"validation_report_{rid}.md",
+                                   mime="text/markdown")
+                with st.expander("Read the report"):
+                    st.markdown(md_safe(text))
+            else:
+                st.caption("Report file not found.")
 
 
 # ---------- layout ----------
