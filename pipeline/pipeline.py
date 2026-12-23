@@ -1076,7 +1076,7 @@ else:
     c1 = full_va >= pv["valid_pr_auc"] + need
     c2 = psi_max <= max(pv["max_feature_psi"], 0.25)
     decision = "Adopted" if (c1 and c2) else "Rejected"
-    rule_txt = f"needs +{need:.2f}" if need > 0 else f"allowed fall {-need:.2f}"
+    rule_txt = f"needs +{need:g}" if need > 0 else f"allowed fall {-need:g}"
     why = (f"Validation PR-AUC {full_va:.3f} vs {pv['valid_pr_auc']:.3f} in {pv['version']} ({rule_txt}): {'ok' if c1 else 'not enough'}. "
            f"Max feature PSI {psi_max:.2f} vs {pv['max_feature_psi']:.2f}: {'ok' if c2 else 'worse'}.")
 entry.update(decision=decision, decision_note=why)

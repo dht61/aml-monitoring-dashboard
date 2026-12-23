@@ -7,6 +7,8 @@ is IBM's synthetic AML transactions (HI-Small, 5.08M transfers).
 
 ## Pages
 
+What each element means, why it is there and what was left out: [DESIGN.md](DESIGN.md).
+
 Every page has the same layout: a row of four headline numbers, then a grid of cards of equal height.
 
 - **Overview**: alerts / day, detection rate, false positive rate, PR-AUC; the main charts (detection by budget,
@@ -45,8 +47,11 @@ Version decisions (validation PR-AUC decides; test is evidence):
   outside the named patterns is only 2% detected).
 - v1.1 72-hour windows: rejected. Drift fell (max feature PSI 1.56 to 1.23) but validation PR-AUC fell to 0.481,
   more than the 0.01 allowed.
-- v1.2 parameter search: rejected. No grid setting beat the current one (0.33 to 0.41 vs 0.48).
-- v1.3 logistic regression: rejected. Validation 0.097; better calibrated (9 of 10 tests pass) but far weaker.
+- v1.2 parameter search (on v1.0): rejected. The current setting stayed best (0.517); the other settings scored 0.40
+  to 0.42, so there was no gain of 0.005 to adopt. The run's decision note prints the required gain rounded to
+  0.01; the rule was 0.005 (a formatting bug, fixed after the run).
+- v1.3 logistic regression (on v1.0): rejected. Validation 0.203 vs 0.517; better calibrated (9 of 10 tests pass)
+  but far weaker.
 
 v1.0 at 300 alerts a day, the budget picked on validation:
 
@@ -60,7 +65,6 @@ Things a reviewer would push back on:
 - 87% of test-period laundering is ACH, a quirk of the simulator, so payment format comes out as the top feature.
 - The "so far" counts grow with time by construction and show as drift (max feature PSI 1.56). The windowed
   version (v1.1) drifts less but ranks worse, so it was not adopted.
-- v1.2 and v1.3 were run on v1.1's windowed features; they should build on v1.0, the adopted version.
 - Synthetic labels, transfer-level rather than customer-level, one seed.
 
 ## Running
