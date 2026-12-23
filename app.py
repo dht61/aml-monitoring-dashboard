@@ -343,9 +343,6 @@ with st.sidebar:
         f"**Model** {CARD.get('Model type', 'LightGBM')} {CARD.get('Version', '').replace(' (demo)', '')}  \n"
         f"**Baseline** 6-scenario rules  \n**Test** {period(kpis.test_period)}"
     )
-    with st.expander("Model card"):
-        for r in card.itertuples():
-            st.markdown(f"**{r.field}**  \n{md_safe(r.value)}")
 
 m_row, r_row = at_budget("model", budget), at_budget("rules", budget)
 version = CARD.get("Version", "")
@@ -355,10 +352,36 @@ st.markdown("## Transaction Monitoring")
 st.caption(f"Test {period(kpis.test_period)} · {short(N_TEST)} txns · {N_LAUND:,} laundering · model {version} · budget {budget:,}/day")
 
 
-tabs = st.tabs(["Overview", "Explain", "Versions"])
+VIEWS = ["Overview", "Documentation"]
+SECTIONS = ["How it works", "Explainability", "Alerts", "Versions"]
+for _k, _v in (("view", VIEWS[0]), ("doc", SECTIONS[0])):
+    # widget keys are dropped while hidden; *_prev keeps the last choice
+    st.session_state.setdefault(f"{_k}_prev", _v)
+    st.session_state.setdefault(_k, st.session_state[f"{_k}_prev"])
+
+
+def keep(key: str) -> None:
+    # a segmented control can be clicked off; keep the last choice instead
+    if st.session_state[key] is None:
+        st.session_state[key] = st.session_state[f"{key}_prev"]
+    st.session_state[f"{key}_prev"] = st.session_state[key]
+
+
+def open_section(section: str) -> None:
+    st.session_state.update(view="Documentation", view_prev="Documentation", doc=section, doc_prev=section)
+
+
+def insight(col, title: str, value: str, note: str, section: str) -> None:
+    with col, st.container(border=True):
+        st.caption(title)
+        st.markdown(f"<div style='font-size:1.35rem; font-weight:600; line-height:1.25'>{escape(value)}</div>",
+                    unsafe_allow_html=True)
+        st.caption(note)
+        st.button("Details →", key=f"go_{section}", on_click=open_section, args=(section,))
+
 
 # ---------- Overview ----------
-with tabs[0]:
+def overview() -> None:
     c = st.columns(4)
     c[0].metric("Alerts / day", num(m_row.test_alerts_per_day),
                 f"{m_row.test_alerts_per_day - r_row.test_alerts_per_day:+,.0f} vs rules",
@@ -373,6 +396,22 @@ with tabs[0]:
     c[3].metric("PR-AUC", f"{kpis.model_pr_auc:.2f}",
                 f"{kpis.model_pr_auc / kpis.rules_pr_auc:.0f}× rules", border=True,
                 help=f"All thresholds. Rules {kpis.rules_pr_auc:.3f}, random {kpis.baseline_pr_auc:.4f}.")
+
+    c = st.columns(4)
+    insight(c[0], "Model", CARD.get("Model type", "—"),
+            f"{len(sg)} features · threshold {DEFAULT_BUDGET} alerts/day", "How it works")
+    top = sg.sort_values("rank").iloc[0]
+    insight(c[1], "Top driver", top.label, f"{top.mean_abs_shap / sg.mean_abs_shap.sum():.0%} of SHAP weight", "Explainability")
+    first = queue.sort_values("score", ascending=False).iloc[0]
+    n_flags = len(first.grounds) if "grounds" in queue.columns else 0
+    insight(c[2], "Highest-scoring alert", f"{first.alert_id} · score {first.score:.2f}",
+            f"{n_flags} red flags · {first.outcome}", "Alerts")
+    if runs is None:
+        insight(c[3], "Versions", "—", "Appears after the next pipeline run", "Versions")
+    else:
+        n_ad = int((runs.decision == "Adopted").sum())
+        insight(c[3], "Live version", str(ADOPTED.version) if ADOPTED is not None else "—",
+                f"{len(runs)} versions · {n_ad} adopted, {len(runs) - n_ad} rejected", "Versions")
 
     left, right = st.columns([2, 1])
     with left, st.container(border=True):
@@ -408,8 +447,8 @@ with tabs[0]:
         card_head("Status", sub)
         st.markdown(f"<div class='fc-grid fc-checks'>{check_cards(failed + CHECKS)}</div>", unsafe_allow_html=True)
 
-# ---------- Explain ----------
-with tabs[1]:
+# ---------- Documentation ----------
+def doc_how() -> None:
     n_feat = int(ADOPTED.features) if ADOPTED is not None else len(sg)
     trees = f" · {int(ADOPTED.trees)} trees" if ADOPTED is not None and pd.notna(ADOPTED.get("trees")) else ""
     model_type = CARD.get("Model type", "LightGBM")
@@ -429,9 +468,16 @@ with tabs[1]:
             f"<div class='s'><div class='k'>{i + 1}</div><div class='n'>{escape(n)}</div><div class='t'>{escape(v)}</div></div>"
             for i, (n, v) in enumerate(steps))
         st.markdown(f"<div class='fc-flow'>{html}</div>", unsafe_allow_html=True)
-    a, b = st.columns([1.2, 1])
-    with a, st.container(border=True):
-        card_head("SHAP summary", "Top features · dot = txn · darker = higher value")
+    with st.container(border=True):
+        card_head("Model card", "What the model is, how it was built and validated, and its limits")
+        cols = st.columns(2)
+        for i, r in enumerate(card.itertuples()):
+            cols[i % 2].markdown(f"**{r.field}**  \n{md_safe(r.value)}")
+
+
+def doc_explain() -> None:
+    with st.container(border=True):
+        card_head("SHAP summary", "Top features · dot = txn · darker = higher value · exact TreeSHAP, log-odds")
         feats = list(dict.fromkeys(sp.feature))
         labels = {f_: sp.loc[sp.feature == f_, "label"].iloc[0] for f_ in feats}
         rng = np.random.default_rng(0)
@@ -453,32 +499,34 @@ with tabs[1]:
         fig.update_yaxes(tickvals=list(range(len(feats))), ticktext=[labels[f_] for f_ in feats][::-1], showgrid=False)
         fig.update_xaxes(title="SHAP value (log-odds)")
         show(style(fig, 470, legend=False), "mod_swarm")
-    with b:
-        q = queue.set_index("alert_id")
-        ids = list(q.index)
-        has_grounds = "grounds" in queue.columns
-        with st.container(border=True):
-            card_head("Alert queue", f"Sample of {len(q)} test alerts · select a row")
-            view = pd.DataFrame({
-                "Alert": ids,
-                "Time": q.time.to_numpy(),
-                "Amount": [f"${v:,.0f}" for v in q.amount_usd],
-                "Score": q.score.to_numpy(),
-                "Flags": [len(g) for g in q.grounds] if has_grounds else [0] * len(q),
-                "Top reason": q.reason_1.to_numpy(),
-                "Outcome": q.outcome.to_numpy(),
-            })
-            event = st.dataframe(
-                view, hide_index=True, height=430, on_select="rerun", selection_mode="single-row", key="queue",
-                column_config={"Score": st.column_config.ProgressColumn("Score", min_value=0.0, max_value=1.0, format="%.2f")},
-            )
-            try:
-                sel = event.selection.rows
-            except AttributeError:
-                sel = []
-            if sel and st.session_state.get("_qsel") != sel[0]:
-                st.session_state["_qsel"] = sel[0]
-                st.session_state["alert"] = ids[sel[0]]
+
+
+def doc_alerts() -> None:
+    q = queue.set_index("alert_id")
+    ids = list(q.index)
+    has_grounds = "grounds" in queue.columns
+    with st.container(border=True):
+        card_head("Alert queue", f"Sample of {len(q)} test alerts · select a row")
+        view = pd.DataFrame({
+            "Alert": ids,
+            "Time": q.time.to_numpy(),
+            "Amount": [f"${v:,.0f}" for v in q.amount_usd],
+            "Score": q.score.to_numpy(),
+            "Flags": [len(g) for g in q.grounds] if has_grounds else [0] * len(q),
+            "Top reason": q.reason_1.to_numpy(),
+            "Outcome": q.outcome.to_numpy(),
+        })
+        event = st.dataframe(
+            view, hide_index=True, height=300, on_select="rerun", selection_mode="single-row", key="queue",
+            column_config={"Score": st.column_config.ProgressColumn("Score", min_value=0.0, max_value=1.0, format="%.2f")},
+        )
+        try:
+            sel = event.selection.rows
+        except AttributeError:
+            sel = []
+        if sel and st.session_state.get("_qsel") != sel[0]:
+            st.session_state["_qsel"] = sel[0]
+            st.session_state["alert"] = ids[sel[0]]
     a, b = st.columns([1, 1.2])
     with a, st.container(border=True):
         card_head("Grounds for suspicion", "Red flags that fired, in plain words")
@@ -523,8 +571,7 @@ with tabs[1]:
         show(style(fig, 400, legend=False), "rev_wf")
 
 
-# ---------- Versions ----------
-with tabs[2]:
+def doc_versions() -> None:
     if runs is None:
         pending()
     else:
@@ -630,3 +677,12 @@ with tabs[2]:
                         st.markdown(md_safe(text))
                 else:
                     st.caption("Report file not found.")
+
+
+# ---------- layout ----------
+view = st.segmented_control("View", VIEWS, key="view", on_change=keep, args=("view",), label_visibility="collapsed")
+if view == "Overview":
+    overview()
+else:
+    sec = st.segmented_control("Section", SECTIONS, key="doc", on_change=keep, args=("doc",), label_visibility="collapsed")
+    {"How it works": doc_how, "Explainability": doc_explain, "Alerts": doc_alerts, "Versions": doc_versions}[sec]()
