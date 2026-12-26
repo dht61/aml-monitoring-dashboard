@@ -67,6 +67,19 @@ Version decisions (validation PR-AUC decides; test is evidence):
 - v1.3 logistic regression (on v1.0): rejected. Validation 0.203 vs 0.517; better calibrated (9 of 10 tests pass)
   but far weaker.
 
+Data refreshes (same v1.0 recipe, newer days; each judged on the newest labelled day):
+
+- v1.0.1, trained 09-04 to 09-07, judged on 09-08: adopted. PR-AUC 0.583 vs 0.522 for v1.0; max feature PSI 0.84
+  vs 2.97. Triggered by v1.0's drift breach.
+- v1.0.2, trained 09-05 to 09-08, judged on 09-09: rejected. PR-AUC 0.494 vs 0.507 for v1.0.1, so v1.0.1 stayed
+  live. One day is a small sample, and the rule doesn't bend for "more recent".
+- Against v1.0 never refreshed: 09-09 PR-AUC 0.507 vs 0.451 (221 vs 197 laundering caught in the day's top 300);
+  09-10 0.551 vs 0.506 (209 vs 190).
+- Drift falls after the refresh but stays above the 0.25 breach limit, because the "so far" counts keep growing.
+  Refreshing slows that down; it doesn't fix it.
+- These PSI values are against each model's training days, so they differ from the 1.56 above, which is measured
+  against the validation days.
+
 v1.0 at 300 alerts a day, the budget picked on validation:
 
 - Model: 297 alerts a day on test, 41% of laundering caught, 69% of alerts are laundering. PR-AUC 0.493.
