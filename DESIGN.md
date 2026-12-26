@@ -38,6 +38,15 @@ Monitoring is grouped the way model-risk tools group it: discrimination (how wel
 the scores mean what they say) and stability (whether inputs and outputs shift). Versions are shown the way
 champion/challenger tools show them: the live model, the challengers, and the rule for promoting one.
 
+A model changes in two ways, and the Documentation page shows them separately:
+
+- **Model changes:** the data stays fixed and the recipe changes (features, settings, model type). Because the data
+  doesn't move, any change in score comes from the change made.
+- **Data refreshes:** the recipe stays fixed and the data moves. New days arrive, the live recipe is retrained on
+  recent days, and it replaces the live model only if it does at least as well on the newest day.
+- Model-risk policies usually treat a retrain with an unchanged design as a minor change with a lighter check. A
+  new design needs full validation. The dashboard follows that split.
+
 ## Shared elements
 
 - **Alert budget (sidebar):** how many alerts a day investigators can work.
@@ -76,7 +85,8 @@ Every card has a Details link to the page that explains it.
 - **Top drivers:** the six features with the largest average SHAP effect.
   - Why: a first look at what the model relies on.
   - Details: Documentation, under Explainability.
-- **Versions:** validation PR-AUC for each version. Blue means adopted.
+- **Versions:** validation PR-AUC for each model change. Blue means adopted. The subtitle names the live model,
+  which can be a refresh.
   - Why: shows at a glance that the model is changed deliberately and that changes can be rejected.
   - Details: Documentation, under Versions.
 - **Status:** failed validation tests and any monitoring check at warning or breach.
@@ -145,11 +155,14 @@ What an investigator sees: which alerts to work, and why each one fired.
 
 ## Documentation
 
-Control first, then explanation, then the model itself.
+Control first (model changes, then data refreshes), then explanation, then the model itself.
 
-- **Live version, versions tested, live validation PR-AUC, live tests passed:** what is live now, and how many
-  changes were tried.
+- **Live version, model changes, data refreshes, tests passed:** what is live now, how many changes of each kind
+  were tried and adopted, and the recipe's test result.
   - Why: the first question in a model review.
+
+Model changes:
+
 - **Rule 1, validation PR-AUC by version:** a version is adopted only if validation PR-AUC doesn't fall below the
   live version by more than that version's allowance. Some versions need a gain instead. Test PR-AUC is shown as
   evidence only.
@@ -167,6 +180,25 @@ Control first, then explanation, then the model itself.
   - The parameter search, where there was one.
   - The full validation report, to read or download.
   - Why: any decision can be traced back to its evidence.
+
+Data refreshes (the last three days played forward, one day at a time):
+
+- How it runs:
+  - Each test day is scored by the model live that morning.
+  - Once its labels are in, the live recipe is retrained on the 4 days before it. The features, settings and tree
+    count stay the same.
+  - The retrained model is judged against the live model on that day, which neither was trained on, and the
+    winner scores the next day.
+  - Labels are assumed to arrive before the next refresh. In a bank, investigation outcomes take weeks.
+- **PR-AUC by test day:** the model live each day against v1.0 never refreshed. The hover shows laundering caught
+  in the day's top 300.
+  - Why: the outcome of the refresh policy. Without the never-refreshed line there is nothing to compare against.
+- **Feature drift by test day:** the largest feature PSI, each day against the model's own training days, for both.
+  - Why: drift is the usual trigger for a refresh. A model trained on recent days should look more like today's
+    data. This shows whether it does.
+- **Refresh log and report:** each refresh's training days, the day it was judged on, its trigger (a drift breach
+  or the schedule), its results against the live model, and the decision. A report is attached for download.
+  - Why: the same audit trail as model changes, for the change that happens most often in production.
 - **Feature importance:** the average SHAP effect of each feature over 20,000 test transfers, coloured by group
   (transaction, velocity, graph).
   - Why: global explanation. It shows which kinds of evidence the model uses.
@@ -199,3 +231,7 @@ Control first, then explanation, then the model itself.
 - **LIME and partial dependence plots:** SHAP is exact for tree models and adds up to the score. LIME is an
   approximation, and partial dependence is global only.
 - **Model gain importance:** biased towards features with many split points. SHAP importance is consistent.
+- **A full test register and SHAP for every refresh:** the design is unchanged, so a refresh gets the lighter check
+  (performance on the newest day and drift). The full checks stay with model changes.
+- **A growing training window for refreshes:** a sliding 4-day window keeps the training size fixed, so a refresh
+  tests whether more recent data helps, not whether more data does.

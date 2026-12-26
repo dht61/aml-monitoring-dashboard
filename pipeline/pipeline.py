@@ -5,8 +5,10 @@ thresholds on the next 2 days, evaluates on the last 3 full days, compares again
 engine tuned on the training days, and writes the dashboard datasets as JSON ({rows, meta}).
 Each run also scores red-flag indicators, runs a validation test suite, appends to the run
 log, writes a validation report, and is adopted or rejected against the last adopted run.
+--refresh keeps the live version's recipe and retrains it on newer days, one test day at a time.
 
     python pipeline/pipeline.py --version v1.2
+    python pipeline/pipeline.py --refresh
 """
 import argparse
 import hashlib
@@ -60,15 +62,19 @@ VERSIONS = {
 DROP = ["dow"]
 ap_ = argparse.ArgumentParser()
 ap_.add_argument("--version", default="v1.3", choices=list(VERSIONS))
+ap_.add_argument("--refresh", action="store_true", help="retrain the live version on newer days, one day at a time")
 ARGS = ap_.parse_args()
-VERSION = ARGS.version
-CFG = VERSIONS[VERSION]
 
 ROOT = Path(__file__).resolve().parents[1]
 RAW = Path(os.environ.get("AML_RAW", ROOT / "data" / "raw"))
 RESULTS = ROOT / "results"
+LIVE = None
+if ARGS.refresh:  # a refresh keeps the live version's recipe
+    LIVE = [r for r in map(json.loads, open(RESULTS / "run_log.jsonl")) if r["decision"] == "Adopted"][-1]
+VERSION = LIVE["version"] if LIVE else ARGS.version
+CFG = VERSIONS[VERSION]
 GENERATED = datetime.now(timezone.utc).isoformat(timespec="seconds")
-RUN_ID = f"{VERSION}-{datetime.now(timezone.utc):%Y%m%d-%H%M}"
+RUN_ID = f"{VERSION}-{'refresh-' if LIVE else ''}{datetime.now(timezone.utc):%Y%m%d-%H%M}"
 OUT = RESULTS / "runs" / RUN_ID
 OUT.mkdir(parents=True, exist_ok=True)
 CODE = Path(__file__).read_text()
@@ -270,6 +276,41 @@ def secs_since_last(ev_acct, ev_t, q_acct, q_t):
     return out
 
 
+def pagerank_log(rows):
+    """log10(PageRank x accounts) on the transfer graph of the given rows (0 = average account); NaN if not in it."""
+    A = sp.csr_matrix((np.ones(rows.sum()), (S[rows], R[rows])), shape=(NACC, NACC))
+    A.data[:] = 1.0
+    A.sum_duplicates()
+    A.data[:] = 1.0
+    outdeg = np.asarray(A.sum(axis=1)).ravel()
+    inv = np.divide(1.0, outdeg, out=np.zeros_like(outdeg), where=outdeg > 0)
+    P = sp.diags(inv) @ A
+    pr = np.full(NACC, 1.0 / NACC)
+    d = 0.85
+    for _ in range(50):
+        dangling = pr[outdeg == 0].sum()
+        pr_new = d * (P.T @ pr) + (d * dangling + 1 - d) / NACC
+        if np.abs(pr_new - pr).sum() < 1e-10:
+            pr = pr_new
+            break
+        pr = pr_new
+    seen = np.zeros(NACC, bool)
+    seen[S[rows]] = True
+    seen[R[rows]] = True
+    return np.where(seen, np.log10(pr * NACC), np.nan)
+
+
+def psi(ref, cur, bins=10):
+    e = np.unique(np.quantile(ref, np.linspace(0, 1, bins + 1)))
+    if len(e) < 3:
+        return 0.0
+    e[0], e[-1] = -np.inf, np.inf
+    a = np.histogram(ref, e)[0] / len(ref)
+    b = np.histogram(cur, e)[0] / max(len(cur), 1)
+    a, b = np.clip(a, 1e-6, None), np.clip(b, 1e-6, None)
+    return float(np.sum((b - a) * np.log(b / a)))
+
+
 log("features")
 F = pd.DataFrame(index=df.index)
 log_amt = np.log10(amt_usd + 1.0)
@@ -319,26 +360,7 @@ F["r_pass_ratio"] = F[f"r_out_{SUF}"] / (F[f"r_in_{SUF}"] + 1.0)
 # graph: PageRank on the training-period transfer graph (past only for valid/test)
 tr = split == "train"
 hist = tr | (split == "burnin")
-A = sp.csr_matrix((np.ones(hist.sum()), (S[hist], R[hist])), shape=(NACC, NACC))
-A.data[:] = 1.0
-A.sum_duplicates()
-A.data[:] = 1.0
-outdeg = np.asarray(A.sum(axis=1)).ravel()
-inv = np.divide(1.0, outdeg, out=np.zeros_like(outdeg), where=outdeg > 0)
-P = sp.diags(inv) @ A
-pr = np.full(NACC, 1.0 / NACC)
-d = 0.85
-for _ in range(50):
-    dangling = pr[outdeg == 0].sum()
-    pr_new = d * (P.T @ pr) + (d * dangling + 1 - d) / NACC
-    if np.abs(pr_new - pr).sum() < 1e-10:
-        pr = pr_new
-        break
-    pr = pr_new
-seen = np.zeros(NACC, bool)
-seen[S[hist]] = True
-seen[R[hist]] = True
-pr_log = np.where(seen, np.log10(pr * NACC), np.nan)   # 0 = average account
+pr_log = pagerank_log(hist)
 F["s_pagerank"] = pr_log[S]
 F["r_pagerank"] = pr_log[R]
 
@@ -376,6 +398,123 @@ GROUP = {f: ("Graph" if f in {"first_pair", "s_distinct_payees", "r_distinct_pay
                               "s_new_payees_24h", "r_new_payers_24h", "s_new_payees_72h", "r_new_payers_72h",
                               "s_secs_since_prev_in", "s_pagerank", "r_pagerank"}
              else "Velocity" if f.startswith(("s_", "r_")) else "Transaction") for f in FEATURES}
+
+
+def feature_matrix(cols):
+    X = np.empty((n, len(cols)), dtype=np.float32)
+    for j, c in enumerate(cols):
+        if c in CAT:
+            v = F[c].cat.codes.to_numpy().astype(np.float32)
+            v[v < 0] = np.nan
+        else:
+            v = F[c].to_numpy(dtype=np.float32)
+        X[:, j] = v
+    return X
+
+
+# ----------------------------------------------------------------------------- data refresh (walk forward)
+# Versions change the recipe on fixed data. A refresh keeps the live recipe (features, settings, tree count) and
+# moves the data: once a test day's labels are in, a challenger is retrained on the 4 days before it and judged
+# against the live model on that day, which neither was trained on. Whichever is live then scores the next day.
+# The graph (PageRank) uses every day before the day judged, as in the main run.
+if LIVE:
+    assert CFG["model"] == "gboost", "refresh is for the gradient boosting recipe"
+    REFRESH_DAYS, PSI_LIMIT = 4, 0.25
+    params, trees = LIVE["params"], int(LIVE["trees"])
+    budget = int(json.load(open(RESULTS / "dashboard" / "kpis.json"))["rows"][0]["default_budget_per_day"])
+    y = df["y"].to_numpy()
+    dates = df["date"].to_numpy()
+    X = feature_matrix(FEATURES)
+    js, jr = FEATURES.index("s_pagerank"), FEATURES.index("r_pagerank")
+    NUM = [f for f in FEATURES if f not in CAT and f not in CALENDAR]
+    DATA_SHA = sha256_file(trans_path)
+
+    def graph(m):  # each model scores with the graph it was built with
+        X[:, js], X[:, jr] = m["pr"][S], m["pr"][R]
+
+    def day_stats(m, d):
+        rows = dates == d
+        graph(m)
+        s = m["clf"].predict_proba(X[rows])[:, 1]
+        yy = y[rows]
+        caught = int(yy[np.argsort(-s, kind="stable")[:budget]].sum())
+        worst = max((psi(X[m["train"], j][~np.isnan(X[m["train"], j])], X[rows, j][~np.isnan(X[rows, j])]), LABEL[f])
+                    for j, f in ((FEATURES.index(f), f) for f in NUM))
+        return dict(pr_auc=average_precision_score(yy, s), caught=caught, precision=caught / budget,
+                    psi=worst[0], psi_feature=worst[1])
+
+    live_pkl = RESULTS / "runs" / LIVE["run_id"] / "model.pkl"
+    assert sha256_file(live_pkl)[:16] == LIVE["model_sha"], "live model file does not match the run log"
+    live = dict(version=VERSION, clf=pickle.loads(live_pkl.read_bytes()), pr=pr_log, train=tr,
+                trained_on=f"{days[BURN_IN]} to {days[-N_TEST - N_VALID - 1]}")
+    frozen = live
+    day_rows, refresh_rows = [], []
+    for i, d in enumerate(test_days):
+        a = day_stats(live, d)
+        b = a if frozen is live else day_stats(frozen, d)
+        day_rows.append({"date": d, "live_version": live["version"], "transactions": int((dates == d).sum()),
+                         "laundering": int(y[dates == d].sum()), "budget": budget,
+                         **{f"live_{k}": v for k, v in a.items()}, **{f"frozen_{k}": v for k, v in b.items()}})
+        log("day", d, "live", live["version"], a, "unchanged", b)
+        if i == len(test_days) - 1:
+            break
+        k = days.index(d)
+        tdays = days[k - REFRESH_DAYS:k]
+        trn = np.isin(dates, tdays)
+        new = dict(version=f"{VERSION}.{i + 1}", pr=pagerank_log(dates < d), train=trn, trained_on=f"{tdays[0]} to {tdays[-1]}")
+        graph(new)
+        new["clf"] = HistGradientBoostingClassifier(**params, max_iter=trees, early_stopping=False,
+                                                    random_state=SEED).fit(X[trn], y[trn])
+        c = day_stats(new, d)
+        trigger = (f"Drift breach: {a['psi_feature']} PSI {a['psi']:.2f} for {live['version']} on {d}"
+                   if a["psi"] >= PSI_LIMIT else "Scheduled daily refresh")
+        ok1, ok2 = c["pr_auc"] >= a["pr_auc"], c["psi"] <= max(a["psi"], PSI_LIMIT)
+        decision = "Adopted" if ok1 and ok2 else "Rejected"
+        note = (f"PR-AUC on {d} {c['pr_auc']:.3f} vs {a['pr_auc']:.3f} for {live['version']} (must not be lower): "
+                f"{'ok' if ok1 else 'lower'}. Max feature PSI {c['psi']:.2f} vs {a['psi']:.2f}: {'ok' if ok2 else 'worse'}.")
+        mp = OUT / f"model_{new['version']}.pkl"
+        mp.write_bytes(pickle.dumps(new["clf"]))
+        refresh_rows.append({"version": new["version"], "run_id": RUN_ID, "generated": GENERATED, "recipe": VERSION,
+                             "live_before": live["version"], "trained_on": new["trained_on"], "train_rows": int(trn.sum()),
+                             "graph_to": days[k - 1], "judged_on": d, "trigger": trigger,
+                             "pr_auc": c["pr_auc"], "live_pr_auc": a["pr_auc"], "caught": c["caught"], "live_caught": a["caught"],
+                             "max_feature_psi": c["psi"], "max_feature_psi_name": c["psi_feature"],
+                             "live_psi": a["psi"], "live_psi_name": a["psi_feature"], "decision": decision, "decision_note": note,
+                             "params": params, "trees": trees, "model_sha": sha256_file(mp)[:16], "code_sha": CODE_SHA[:16],
+                             "data_sha": DATA_SHA[:16]})
+        log("refresh", new["version"], decision, note)
+        if decision == "Adopted":
+            live = new
+    write_dataset("refresh_days", day_rows,
+                  f"Each test day scored by the model live that morning, and by {VERSION} never refreshed: PR-AUC, laundering "
+                  f"caught in the day's top {budget}, and the largest feature PSI (the day vs the model's training days).")
+    write_dataset("refresh_log", refresh_rows,
+                  f"Each refresh of the {VERSION} recipe: days trained on, day judged on, trigger, results against the live model, decision.")
+    L = [f"# Data refresh report: {RUN_ID}", "",
+         f"- Recipe: {VERSION} ({CFG['change']}), {trees} trees; " + ", ".join(f"{k_} {v:g}" for k_, v in params.items()) + ".",
+         f"- Each refresh retrains the recipe on the {REFRESH_DAYS} days before the newest labelled day and is judged on that day.",
+         "- Rule: it goes live only if its PR-AUC on that day is at least the live model's, and its largest feature PSI "
+         f"(that day vs its own training days) is no worse than the live model's or under {PSI_LIMIT}.",
+         f"- Generated {GENERATED}. Code {CODE_SHA[:16]}, data {DATA_SHA[:16]}, live model {LIVE['model_sha']} ({LIVE['run_id']}).",
+         "", "## Refreshes", ""]
+    L += [f"- {r['version']}: trained on {r['trained_on']} ({r['train_rows']:,} rows), judged on {r['judged_on']}. "
+          f"Trigger: {r['trigger']}. **{r['decision']}**. {r['decision_note']} Model {r['model_sha']}." for r in refresh_rows]
+    L += ["", f"## Test days (top {budget} of each day reviewed)", ""]
+    L += [f"- {r['date']}: live {r['live_version']} PR-AUC {r['live_pr_auc']:.3f}, caught {r['live_caught']} of {r['laundering']}, "
+          f"max PSI {r['live_psi']:.2f} ({r['live_psi_feature']}); {VERSION} unchanged PR-AUC {r['frozen_pr_auc']:.3f}, "
+          f"caught {r['frozen_caught']}, max PSI {r['frozen_psi']:.2f} ({r['frozen_psi_feature']})." for r in day_rows]
+    L += ["", "## Limits", "",
+          "- Each decision rests on one day (about 500 laundering transfers): this shows the mechanism, not that it is stable.",
+          "- Labels are assumed to arrive before the next refresh. In a bank, investigation outcomes take weeks.",
+          "- A refresh gets a lighter check than a new version (no test register, no SHAP), since the design is unchanged."]
+    report = "\n".join(L) + "\n"
+    (OUT / "report.md").write_text(report)
+    (RESULTS / "reports").mkdir(exist_ok=True)
+    (RESULTS / "reports" / f"{RUN_ID}.md").write_text(report)
+    for name in ("refresh_days", "refresh_log"):
+        shutil.copy(OUT / f"{name}.json", RESULTS / "dashboard" / f"{name}.json")
+    log("done", RUN_ID)
+    raise SystemExit(0)
 
 
 def dur(s):
@@ -531,14 +670,7 @@ class GBoost:
         self.cols = list(cols)
         self.params = dict(BASE_PARAMS if params is None else params)
         self.search = None
-        X = np.empty((n, len(cols)), dtype=np.float32)
-        for j, c in enumerate(cols):
-            if c in CAT:
-                v = F[c].cat.codes.to_numpy().astype(np.float32)
-                v[v < 0] = np.nan
-            else:
-                v = F[c].to_numpy(dtype=np.float32)
-            X[:, j] = v
+        X = feature_matrix(cols)
         self.X = X
         if n_iter is None:
             n_iter, best_ap = self.pick_trees(self.params, yy)
@@ -701,17 +833,6 @@ for b in range(len(edges) - 1):
 write_dataset("calibration", cal_rows, "Calibration on the test days: transfers grouped by predicted probability; mean prediction vs the share that really was laundering.")
 
 # ----------------------------------------------------------------------------- daily performance + score drift
-def psi(ref, cur, bins=10):
-    e = np.unique(np.quantile(ref, np.linspace(0, 1, bins + 1)))
-    if len(e) < 3:
-        return 0.0
-    e[0], e[-1] = -np.inf, np.inf
-    a = np.histogram(ref, e)[0] / len(ref)
-    b = np.histogram(cur, e)[0] / max(len(cur), 1)
-    a, b = np.clip(a, 1e-6, None), np.clip(b, 1e-6, None)
-    return float(np.sum((b - a) * np.log(b / a)))
-
-
 def band(v):
     return "green" if v < 0.1 else "amber" if v < 0.25 else "red"
 

@@ -40,6 +40,8 @@ def test_app_runs_and_reacts():
         if target == "Alerts":
             at.selectbox(key="alert").set_value("A-002").run()
             ok(at)
+        if target == "Documentation":
+            assert "Data refreshes" in [m.label for m in at.metric]
         if target == "Documentation" and "report_run" in keys:
             runs = at.selectbox(key="report_run").options
             at.selectbox(key="report_run").set_value(runs[-1]).run()

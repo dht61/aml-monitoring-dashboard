@@ -17,9 +17,12 @@ Every page has the same layout: a row of four headline numbers, then a grid of c
   precision / recall / F1), the validation test register and the monitoring checks.
 - **Alerts**: caught, missed, false positives, precision; the alert queue; for the selected alert, the red flags that
   fired (grounds for suspicion) and its SHAP score breakdown.
-- **Documentation**: the live version and the two decision rules by version (validation PR-AUC, feature drift); the
-  version log; each version's change, reason, decision, tests and validation report; explainability (SHAP importance
-  and summary); how the model works and the model card.
+- **Documentation**: two kinds of version, shown separately.
+  - Model changes: the two decision rules by version (validation PR-AUC, feature drift), the version log, and each
+    version's change, reason, decision, tests and validation report.
+  - Data refreshes: the live recipe retrained on newer days, with each test day's PR-AUC and drift against the
+    never-refreshed model, and the refresh log.
+  - Then explainability (SHAP importance and summary), how the model works, and the model card.
 
 The sidebar sets the daily alert budget.
 
@@ -35,6 +38,17 @@ One model (scikit-learn gradient boosting), changed one thing at a time:
 - v1.1 (features): "to date" counts replaced by 72-hour windows, after a feature PSI breach.
 - v1.2 (parameters): tree size and learning rate tuned on a small grid on the validation days.
 - v1.3 (model): logistic regression instead, kept only if within 0.01 validation PR-AUC (simpler is preferred).
+
+`pipeline/pipeline.py --refresh` is the other kind of version: same recipe, newer data. It plays the three test days
+forward one at a time:
+
+- The model live that morning scores the day.
+- Once the day's labels are in, the live recipe (same features, settings and tree count) is retrained on the 4 days
+  before it, giving v1.0.1, v1.0.2 and so on.
+- The retrained model replaces the live one only if its PR-AUC on that day is at least as high and its largest
+  feature PSI (that day against its own training days) is no worse.
+- Each refresh is logged with its training days, trigger (a drift breach or the schedule) and decision, and a
+  report is written.
 
 ## Results
 
@@ -83,6 +97,7 @@ Get `HI-Small_Trans.csv` and `HI-Small_Patterns.txt` from Kaggle
 ```bash
 pip install -r pipeline/requirements.txt
 for v in v1.0 v1.1 v1.2 v1.3; do python pipeline/pipeline.py --version $v; done
+python pipeline/pipeline.py --refresh
 cp results/dashboard/*.json data/ && cp results/reports/*.md reports/
 ```
 

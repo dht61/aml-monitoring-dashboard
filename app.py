@@ -101,6 +101,8 @@ dq = load("data_quality")
 card = load("model_card")
 vtests = load_opt("validation_tests")
 runs = load_opt("run_log")
+refresh_log = load_opt("refresh_log")
+refresh_days = load_opt("refresh_days")
 
 FEATURE_NAMES = {
     "fmt": "Payment type", "s_pagerank": "Sender PageRank", "r_pagerank": "Receiver PageRank",
@@ -141,6 +143,10 @@ N_NORMAL = N_TEST - N_LAUND
 CARD = card.set_index("field").value
 ADOPTED = runs[runs.decision == "Adopted"].iloc[-1] if runs is not None and (runs.decision == "Adopted").any() else None
 N_PASS = int((vtests.status == "pass").sum()) if vtests is not None else None
+# A refresh keeps the adopted recipe and retrains it on newer days; the live model is the last one adopted.
+REFRESHED = refresh_log[refresh_log.decision == "Adopted"] if refresh_log is not None else None
+LIVE = REFRESHED.iloc[-1] if REFRESHED is not None and len(REFRESHED) else None
+LIVE_VERSION = str(LIVE.version) if LIVE is not None else (str(ADOPTED.version) if ADOPTED is not None else "")
 
 
 # ---------- formatting ----------
@@ -493,7 +499,7 @@ def overview() -> None:
     a, b, c3 = st.columns(3)
     with panel(a, "Top drivers", "Mean |SHAP|", ("Documentation", "explain")):
         show(shap_bars(6, 250), "ov_shap")
-    with panel(b, "Versions", "Validation PR-AUC · blue = adopted", ("Documentation", "versions")):
+    with panel(b, "Versions", f"Model changes · blue = adopted · live {LIVE_VERSION}", ("Documentation", "versions")):
         if runs is None:
             pending()
         else:
@@ -620,15 +626,25 @@ def alerts() -> None:
 def documentation() -> None:
     if runs is not None and ADOPTED is not None:
         n_ad = int((runs.decision == "Adopted").sum())
+        n_rf = 0 if refresh_log is None else len(refresh_log)
+        n_rf_ad = 0 if refresh_log is None else int((refresh_log.decision == "Adopted").sum())
         kpi_row([
-            dict(label="Live version", value=str(ADOPTED.version), help=str(ADOPTED.change)),
-            dict(label="Versions tested", value=str(len(runs)), delta=f"{n_ad} adopted, {len(runs) - n_ad} rejected", color="off"),
-            dict(label="Live validation PR-AUC", value=f"{ADOPTED.valid_pr_auc:.3f}", help="The number that decides versions."),
-            dict(label="Live tests passed", value=f"{int(ADOPTED.tests_passed)}/{int(ADOPTED.tests_total)}"),
+            dict(label="Live version", value=LIVE_VERSION,
+                 help=(f"{ADOPTED.version} recipe, retrained on {LIVE.trained_on}" if LIVE is not None else str(ADOPTED.change))),
+            dict(label="Model changes", value=str(len(runs)), delta=f"{n_ad} adopted, {len(runs) - n_ad} rejected", color="off",
+                 help="Same data, one change to the recipe per version."),
+            dict(label="Data refreshes", value=str(n_rf), delta=f"{n_rf_ad} adopted, {n_rf - n_rf_ad} rejected" if n_rf else None,
+                 color="off", help="Same recipe, retrained on newer days."),
+            dict(label="Tests passed", value=f"{int(ADOPTED.tests_passed)}/{int(ADOPTED.tests_total)}",
+                 help=f"Full validation of the {ADOPTED.version} recipe. Refreshes get the lighter check below."),
         ])
-    section("Versions", "One change per version. A version goes live only if validation PR-AUC holds and feature drift "
-                        "doesn't get worse; the test days are never used to decide.")
+    section("Model changes", "Same data, one change to the recipe per version. A version goes live only if validation "
+                             "PR-AUC holds and feature drift doesn't get worse; the test days are never used to decide.")
     versions()
+    section("Data refreshes", "Same recipe, newer data. Once a day's labels are in, the live recipe is retrained on the 4 days "
+                              "before it, and replaces the live model only if it does at least as well on that day and drift "
+                              "is no worse.")
+    refreshes()
     section("Explainability", "Exact SHAP values: each feature's push on the score, in log-odds. They add up to the score.")
     explain_charts()
     section("Model", "What the model is and how a transfer becomes an alert.")
@@ -647,7 +663,8 @@ def how_it_works() -> None:
         ("Threshold", f"{DEFAULT_BUDGET} alerts/day"),
         ("Explain", "SHAP per alert"),
         ("Monitor", f"{len(CHECKS)} checks"),
-        ("Document", f"{len(runs)} versions logged" if runs is not None else "version log"),
+        ("Document", (f"{len(runs)} versions" + (f", {len(refresh_log)} refreshes" if refresh_log is not None else "")
+                      + " logged") if runs is not None else "version log"),
     ]
     with st.container(border=True):
         html = "<div class='a'>→</div>".join(
@@ -792,6 +809,55 @@ def versions() -> None:
                     st.markdown(md_safe(text))
             else:
                 st.caption("Report file not found.")
+
+
+def refreshes() -> None:
+    if refresh_log is None or refresh_days is None:
+        pending()
+        return
+    d = refresh_days.sort_values("date")
+    x = [day(v) for v in d.date]
+    base = str(ADOPTED.version) if ADOPTED is not None else "v1.0"
+    top = int(d.budget.iloc[0])
+    a, b = st.columns(2)
+    with panel(a, "PR-AUC by test day", f"Scored by the model live that morning · grey = {base} never refreshed"):
+        fig = go.Figure()
+        fig.add_bar(x=x, y=d.frozen_pr_auc, name=f"{base} unchanged", marker_color=RULES,
+                    customdata=np.stack([d.frozen_caught, d.laundering], axis=-1),
+                    hovertemplate=f"{base}: %{{y:.3f}} · %{{customdata[0]}} of %{{customdata[1]}} caught in the top {top}<extra></extra>")
+        fig.add_bar(x=x, y=d.live_pr_auc, name="With refreshes", marker_color=MODEL,
+                    text=[f"{v:.3f}<br>{ver}" for v, ver in zip(d.live_pr_auc, d.live_version)], textposition="outside",
+                    cliponaxis=False, customdata=np.stack([d.live_caught, d.laundering, d.live_version], axis=-1),
+                    hovertemplate=f"%{{customdata[2]}}: %{{y:.3f}} · %{{customdata[0]}} of %{{customdata[1]}} caught in the top {top}<extra></extra>")
+        fig.update_layout(barmode="group")
+        fig.update_yaxes(range=[0, max(d.live_pr_auc.max(), d.frozen_pr_auc.max()) * 1.3])
+        show(style(fig, 260, hover="x unified"), "rf_auc")
+    with panel(b, "Feature drift by test day", "Largest feature PSI · the day vs the model's training days"):
+        fig = go.Figure()
+        for col, name, color in (("frozen", f"{base} unchanged", RULES), ("live", "With refreshes", MODEL)):
+            fig.add_bar(x=x, y=d[f"{col}_psi"], name=name, marker_color=color, customdata=d[f"{col}_psi_feature"],
+                        hovertemplate=f"{name}: %{{y:.2f}} · %{{customdata}}<extra></extra>")
+        fig.add_hline(y=LIMITS["psi"][1], line=dict(color=INK_2, dash="dash", width=1), annotation_text=f"breach {LIMITS['psi'][1]}",
+                      annotation_position="top right", annotation_font_color=INK_2)
+        fig.update_layout(barmode="group")
+        show(style(fig, 260, hover="x unified"), "rf_psi")
+    with st.container(border=True):
+        card_head("Refresh log", "Every refresh: data used, trigger, result against the live model, decision")
+        view = pd.DataFrame({
+            "Version": refresh_log.version, "Trained on": [period(t) for t in refresh_log.trained_on],
+            "Judged on": [day(t) for t in refresh_log.judged_on], "Trigger": refresh_log.trigger,
+            "PR-AUC (new vs live)": [f"{p_:.3f} vs {q_:.3f}" for p_, q_ in zip(refresh_log.pr_auc, refresh_log.live_pr_auc)],
+            "Max PSI (new vs live)": [f"{p_:.2f} vs {q_:.2f}" for p_, q_ in zip(refresh_log.max_feature_psi, refresh_log.live_psi)],
+            "Decision": refresh_log.decision,
+        })
+        st.dataframe(view, hide_index=True, column_config={"Trigger": st.column_config.TextColumn(width="large")})
+        rid = str(refresh_log.run_id.iloc[-1])
+        path = REPORTS / f"{rid}.md"
+        if path.exists():
+            text = path.read_text()
+            st.download_button("Download refresh report (.md)", text, file_name=f"refresh_report_{rid}.md", mime="text/markdown")
+            with st.expander("Read the report"):
+                st.markdown(md_safe(text))
 
 
 # ---------- layout ----------
