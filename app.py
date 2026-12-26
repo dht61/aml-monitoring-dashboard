@@ -100,9 +100,9 @@ fdrift = load("feature_drift")
 dq = load("data_quality")
 card = load("model_card")
 vtests = load_opt("validation_tests")
-runs = load_opt("run_log")
-refresh_log = load_opt("refresh_log")
-refresh_days = load_opt("refresh_days")
+runs = load_opt("run_log")          # the launch run (v1.0) and its full validation
+steps = load_opt("versions")        # the timeline: launch, then each day a data refresh and a model change
+vdays = load_opt("version_days")    # each test day: the model live that morning vs v1.0 never changed
 
 FEATURE_NAMES = {
     "fmt": "Payment type", "s_pagerank": "Sender PageRank", "r_pagerank": "Receiver PageRank",
@@ -143,10 +143,9 @@ N_NORMAL = N_TEST - N_LAUND
 CARD = card.set_index("field").value
 ADOPTED = runs[runs.decision == "Adopted"].iloc[-1] if runs is not None and (runs.decision == "Adopted").any() else None
 N_PASS = int((vtests.status == "pass").sum()) if vtests is not None else None
-# A refresh keeps the adopted recipe and retrains it on newer days; the live model is the last one adopted.
-REFRESHED = refresh_log[refresh_log.decision == "Adopted"] if refresh_log is not None else None
-LIVE = REFRESHED.iloc[-1] if REFRESHED is not None and len(REFRESHED) else None
+LIVE = steps[steps.decision == "Adopted"].iloc[-1] if steps is not None else None
 LIVE_VERSION = str(LIVE.version) if LIVE is not None else (str(ADOPTED.version) if ADOPTED is not None else "")
+KIND = {"Launch": ("star", "Launch"), "Data refresh": ("circle", "New data"), "Model change": ("diamond", "Model change")}
 
 
 # ---------- formatting ----------
@@ -365,16 +364,16 @@ with st.sidebar:
     st.divider()
     st.caption(
         "**Data** IBM AML HI-Small (synthetic)  \n"
-        f"**Model** {CARD.get('Model type', 'LightGBM')} {CARD.get('Version', '').replace(' (demo)', '')}  \n"
+        f"**Model** {CARD.get('Model type', 'LightGBM')} v1.0 at launch · live {LIVE_VERSION}  \n"
         f"**Baseline** 6-scenario rules  \n**Test** {period(kpis.test_period)}"
     )
 
 m_row, r_row = at_budget("model", budget), at_budget("rules", budget)
-version = CARD.get("Version", "")
 
 # ---------- header ----------
 st.markdown("## Transaction Monitoring")
-st.caption(f"Test {period(kpis.test_period)} · {short(N_TEST)} txns · {N_LAUND:,} laundering · model {version} · budget {budget:,}/day")
+st.caption(f"Test {period(kpis.test_period)} · {short(N_TEST)} txns · {N_LAUND:,} laundering · v1.0 as launched "
+           f"(live now {LIVE_VERSION}) · budget {budget:,}/day")
 
 
 VIEWS = ["Overview", "Insights", "Alerts", "Documentation"]
@@ -425,14 +424,39 @@ def status_items() -> list[dict]:
     return failed + CHECKS
 
 
-def version_chart(height: int) -> go.Figure:
-    adopted = runs.decision == "Adopted"
-    fig = go.Figure(go.Bar(
-        x=list(runs.version), y=runs.valid_pr_auc, marker_color=[MODEL if a_ else RULES for a_ in adopted],
-        text=[f"{v:.3f}<br>{d}" for v, d in zip(runs.valid_pr_auc, runs.decision)], textposition="outside", cliponaxis=False,
-        customdata=runs.change, hovertemplate="%{x}: validation PR-AUC %{y:.3f}<br>%{customdata}<extra></extra>"))
-    fig.update_yaxes(range=[0, runs.valid_pr_auc.max() * 1.3], showticklabels=False)
-    return style(fig, height, legend=False)
+def progression_chart(metric: str, height: int, labels: bool = True) -> go.Figure:
+    """Every version in order: the candidate (blue = adopted, grey = rejected) against the model it had to beat.
+    Circle = new data (refresh), diamond = model change, star = launch. Shaded bands group each day."""
+    st_ = steps.reset_index(drop=True)
+    x = list(st_.version)
+    live_col = "live_pr_auc" if metric == "pr_auc" else "live_psi"
+    fig = go.Figure()
+    for i, (dte, g) in enumerate(st_.groupby("date", sort=False)):
+        x0, x1 = g.index.min() - 0.5, g.index.max() + 0.5
+        if i % 2:
+            fig.add_vrect(x0=x0, x1=x1, fillcolor="rgba(0,0,0,0.035)", line_width=0, layer="below")
+        fig.add_annotation(x=(x0 + x1) / 2, y=1.0, yref="paper", yanchor="bottom", showarrow=False,
+                           text=day(dte, False), font=dict(size=11, color=INK_2))
+    fig.add_scatter(x=x, y=st_[live_col], name="Model it had to beat", mode="markers",
+                    marker=dict(symbol="line-ew", size=16, line=dict(width=3, color=INK_2)),
+                    hovertemplate="live model: %{y:.3f}<extra></extra>")
+    ok = st_.decision == "Adopted"
+    fig.add_scatter(
+        x=x, y=st_[metric], name="Candidate", mode="markers+text" if labels else "markers",
+        marker=dict(size=13, symbol=[KIND[k][0] for k in st_.kind], color=[MODEL if o else RULES for o in ok],
+                    line=dict(color="white", width=1.5)),
+        text=[f"{v:.2f}" if pd.notna(v) else "" for v in st_[metric]], textposition="top center",
+        customdata=np.stack([st_.kind, st_.change, st_.decision], axis=-1),
+        hovertemplate="%{x} · %{customdata[0]}<br>%{customdata[1]}<br>%{y:.3f} · %{customdata[2]}<extra></extra>")
+    if metric == "psi":
+        fig.add_hline(y=LIMITS["psi"][1], line=dict(color=INK_2, dash="dash", width=1), annotation_text=f"breach {LIMITS['psi'][1]}",
+                      annotation_position="bottom right", annotation_font_color=INK_2)
+    top = np.nanmax(np.r_[st_[metric].to_numpy(dtype=float), st_[live_col].to_numpy(dtype=float)])
+    fig.update_yaxes(range=[0, top * 1.25])
+    fig.update_xaxes(type="category")
+    fig = style(fig, height, legend=False)
+    fig.update_layout(margin=dict(t=24))
+    return fig
 
 
 def threshold_chart(height: int) -> go.Figure:
@@ -499,11 +523,11 @@ def overview() -> None:
     a, b, c3 = st.columns(3)
     with panel(a, "Top drivers", "Mean |SHAP|", ("Documentation", "explain")):
         show(shap_bars(6, 250), "ov_shap")
-    with panel(b, "Versions", f"Model changes · blue = adopted · live {LIVE_VERSION}", ("Documentation", "versions")):
-        if runs is None:
+    with panel(b, "Versions", f"PR-AUC on each new day · blue = adopted · live {LIVE_VERSION}", ("Documentation", "versions")):
+        if steps is None:
             pending()
         else:
-            show(version_chart(250), "ov_versions")
+            show(progression_chart("pr_auc", 250, labels=False), "ov_versions")
     with panel(c3, "Status", (f"Tests {N_PASS}/{len(vtests)} passed · " if vtests is not None else "") +
                f"{N_BREACH} breach, {N_WARN} warning", ("Insights", "status")):
         flagged = [c_ for c_ in status_items() if c_["status"] != "ok"]
@@ -624,27 +648,24 @@ def alerts() -> None:
 
 # ---------- Documentation: versions (control), explainability, how the model works ----------
 def documentation() -> None:
-    if runs is not None and ADOPTED is not None:
-        n_ad = int((runs.decision == "Adopted").sum())
-        n_rf = 0 if refresh_log is None else len(refresh_log)
-        n_rf_ad = 0 if refresh_log is None else int((refresh_log.decision == "Adopted").sum())
+    if steps is not None and ADOPTED is not None:
+        after = steps[steps.kind != "Launch"]
+        n_ad = int((after.decision == "Adopted").sum())
+        last = vdays.sort_values("date").iloc[-1] if vdays is not None else None
         kpi_row([
-            dict(label="Live version", value=LIVE_VERSION,
-                 help=(f"{ADOPTED.version} recipe, retrained on {LIVE.trained_on}" if LIVE is not None else str(ADOPTED.change))),
-            dict(label="Model changes", value=str(len(runs)), delta=f"{n_ad} adopted, {len(runs) - n_ad} rejected", color="off",
-                 help="Same data, one change to the recipe per version."),
-            dict(label="Data refreshes", value=str(n_rf), delta=f"{n_rf_ad} adopted, {n_rf - n_rf_ad} rejected" if n_rf else None,
-                 color="off", help="Same recipe, retrained on newer days."),
-            dict(label="Tests passed", value=f"{int(ADOPTED.tests_passed)}/{int(ADOPTED.tests_total)}",
-                 help=f"Full validation of the {ADOPTED.version} recipe. Refreshes get the lighter check below."),
+            dict(label="Live version", value=LIVE_VERSION, help=f"{LIVE.kind}: {LIVE.change}"),
+            dict(label="Steps after launch", value=str(len(after)), delta=f"{n_ad} adopted, {len(after) - n_ad} rejected", color="off",
+                 help=f"{int((after.kind == 'Data refresh').sum())} data refreshes and {int((after.kind == 'Model change').sum())} model changes."),
+            dict(label="PR-AUC, last day", value=f"{last.live_pr_auc:.3f}" if last is not None else "—",
+                 delta=f"{last.live_pr_auc - last.frozen_pr_auc:+.3f} vs v1.0 never changed" if last is not None else None,
+                 help="The last test day, scored by the model live that morning."),
+            dict(label="Launch tests passed", value=f"{int(ADOPTED.tests_passed)}/{int(ADOPTED.tests_total)}",
+                 help="Full validation of v1.0 before launch."),
         ])
-    section("Model changes", "Same data, one change to the recipe per version. A version goes live only if validation "
-                             "PR-AUC holds and feature drift doesn't get worse; the test days are never used to decide.")
+    section("Versions", "Launch, then each new day: the live recipe retrained on the newest 4 days (new data), then one change to "
+                        "the recipe on the same days (model change). Each is judged on that day against the model live at that "
+                        "point, and the live model scores the next day.")
     versions()
-    section("Data refreshes", "Same recipe, newer data. Once a day's labels are in, the live recipe is retrained on the 4 days "
-                              "before it, and replaces the live model only if it does at least as well on that day and drift "
-                              "is no worse.")
-    refreshes()
     section("Explainability", "Exact SHAP values: each feature's push on the score, in log-odds. They add up to the score.")
     explain_charts()
     section("Model", "What the model is and how a transfer becomes an alert.")
@@ -655,7 +676,7 @@ def how_it_works() -> None:
     n_feat = int(ADOPTED.features) if ADOPTED is not None else len(sg)
     trees = f" · {int(ADOPTED.trees)} trees" if ADOPTED is not None and pd.notna(ADOPTED.get("trees")) else ""
     model_type = CARD.get("Model type", "LightGBM")
-    steps = [
+    flow = [
         ("Ledger", "sender, receiver, amount, time"),
         ("Features", f"{n_feat}: transaction, velocity, graph"),
         ("Model", f"{model_type}{trees}"),
@@ -663,13 +684,12 @@ def how_it_works() -> None:
         ("Threshold", f"{DEFAULT_BUDGET} alerts/day"),
         ("Explain", "SHAP per alert"),
         ("Monitor", f"{len(CHECKS)} checks"),
-        ("Document", (f"{len(runs)} versions" + (f", {len(refresh_log)} refreshes" if refresh_log is not None else "")
-                      + " logged") if runs is not None else "version log"),
+        ("Document", f"{len(steps)} versions logged" if steps is not None else "version log"),
     ]
     with st.container(border=True):
         html = "<div class='a'>→</div>".join(
             f"<div class='s'><div class='k'>{i + 1}</div><div class='n'>{escape(n)}</div><div class='t'>{escape(v)}</div></div>"
-            for i, (n, v) in enumerate(steps))
+            for i, (n, v) in enumerate(flow))
         st.markdown(f"<div class='fc-flow'>{html}</div>", unsafe_allow_html=True)
     with st.expander("Model card"):
         cols = st.columns(2)
@@ -705,92 +725,115 @@ def explain_charts() -> None:
         show(style(fig, 420, legend=False), "mod_swarm")
 
 
+def story_strip() -> None:
+    cards = []
+    for r in steps.itertuples():
+        adopted = r.decision == "Adopted"
+        colour = STATUS["ok"] if adopted else RULES
+        what = f"Retrained {period(r.trained_on)}" if r.kind == "Data refresh" else str(r.change).split(": ", 1)[-1]
+        score = (f"validation {r.pr_auc:.3f}" if r.kind == "Launch" else f"{r.pr_auc:.3f} vs {r.live_pr_auc:.3f}")
+        cards.append(
+            f"<div class='s' style='border-left:4px solid {colour}'><div class='k'>{escape(day(r.date, False))} · "
+            f"{escape(KIND[r.kind][1])}</div><div class='n'>{escape(r.version)}</div><div class='t'>{escape(what)}</div>"
+            f"<div class='v'>{escape(score)}</div><div class='t' style='color:{colour}; font-weight:600'>{escape(r.decision)}</div></div>")
+    with st.container(border=True):
+        card_head("The story", "Each card is one version: when, what changed, PR-AUC against the model it had to beat, decision")
+        st.markdown(f"<div class='fc-flow'>{'<div class=a>→</div>'.join(cards)}</div>", unsafe_allow_html=True)
+
+
 def versions() -> None:
-    if runs is None:
+    if steps is None:
         pending()
         return
-    rx = list(runs.version)
-    a, b = st.columns(2)
-    with panel(a, "Rule 1: validation PR-AUC", "Must not fall below the live version · test shown as evidence"):
-        fig = go.Figure()
-        fig.add_scatter(x=rx, y=runs.valid_pr_auc, name="Validation (decides)", mode="lines+markers",
-                        line=dict(color=MODEL, width=2.5), marker=dict(size=10, color=[MODEL if d == "Adopted" else RULES for d in runs.decision]),
-                        customdata=runs.decision, hovertemplate="%{x}: validation %{y:.3f} · %{customdata}<extra></extra>")
-        fig.add_scatter(x=rx, y=runs.test_pr_auc, name="Test (evidence)", mode="lines+markers", line=dict(color=RULES, width=2, dash="dot"),
-                        marker=dict(size=7), hovertemplate="%{x}: test %{y:.3f}<extra></extra>")
-        fig.update_yaxes(range=[0, max(runs.valid_pr_auc.max(), runs.test_pr_auc.max()) * 1.2])
-        show(style(fig, 260, hover="x unified"), "ver_auc")
-    with panel(b, "Rule 2: feature drift", "Largest feature PSI on the test days · must not get worse"):
-        fig = go.Figure()
-        fig.add_bar(x=rx, y=runs.max_feature_psi, showlegend=False,
-                    marker_color=[STATUS[grade(v, LIMITS["psi"])] for v in runs.max_feature_psi],
-                    text=[f"{v:.2f}" for v in runs.max_feature_psi], textposition="outside", cliponaxis=False,
-                    customdata=runs.max_feature_psi_name, hovertemplate="%{x}: %{y:.2f}<br>%{customdata}<extra></extra>")
-        for v, label in ((LIMITS["psi"][0], "warn"), (LIMITS["psi"][1], "breach")):
-            fig.add_hline(y=v, line=dict(color=INK_2, dash="dash", width=1), annotation_text=f"{label} {v}",
-                          annotation_position="top right", annotation_font_color=INK_2)
-        fig.update_yaxes(range=[0, max(0.35, runs.max_feature_psi.max() * 1.25)])
-        show(style(fig, 260, legend=False), "ver_psi")
+    story_strip()
+    a, b, c3 = st.columns(3)
+    with panel(a, "Rule 1: PR-AUC on the new day", "Must not fall below the dash, the model it has to beat (changes have "
+               "their own allowance) · ● new data ◆ model change · blue = adopted"):
+        show(progression_chart("pr_auc", 280), "ver_auc")
+    with panel(b, "Rule 2: feature drift", "Largest feature PSI, the day vs the model's training days · must not end up above "
+               "the dash, or must stay under the breach line"):
+        show(progression_chart("psi", 280), "ver_psi")
+    with panel(c3, "Did it pay off?", "Each test day: the model live that morning vs v1.0 never changed"):
+        if vdays is None:
+            pending()
+        else:
+            d = vdays.sort_values("date")
+            x = [day(v) for v in d.date]
+            top = int(d.budget.iloc[0])
+            fig = go.Figure()
+            fig.add_bar(x=x, y=d.frozen_pr_auc, name="v1.0 never changed", marker_color=RULES,
+                        customdata=np.stack([d.frozen_caught, d.laundering], axis=-1),
+                        hovertemplate=f"v1.0: %{{y:.3f}} · %{{customdata[0]}} of %{{customdata[1]}} caught in the top {top}<extra></extra>")
+            fig.add_bar(x=x, y=d.live_pr_auc, name="Live that morning", marker_color=MODEL,
+                        text=[f"{v:.2f}<br>{ver}" for v, ver in zip(d.live_pr_auc, d.live_version)], textposition="outside",
+                        cliponaxis=False, customdata=np.stack([d.live_caught, d.laundering, d.live_version], axis=-1),
+                        hovertemplate=f"%{{customdata[2]}}: %{{y:.3f}} · %{{customdata[0]}} of %{{customdata[1]}} caught in the top {top}<extra></extra>")
+            fig.update_layout(barmode="group")
+            fig.update_yaxes(range=[0, max(d.live_pr_auc.max(), d.frozen_pr_auc.max()) * 1.35])
+            show(style(fig, 280, hover="x unified"), "ver_outcome")
     with st.container(border=True):
-        card_head("Version log", "Every version, its change, results and decision")
+        card_head("Version log", "Every version in order, with the data it was trained on and the model it had to beat")
         view = pd.DataFrame({
-            "Version": runs.version, "Model": runs.get("model", pd.Series([""] * len(runs))), "Change": runs.change,
-            "Val PR-AUC": runs.valid_pr_auc.round(3), "Test PR-AUC": runs.test_pr_auc.round(3),
-            "Max feature PSI": runs.max_feature_psi.round(2),
-            "Tests": [f"{p_}/{t_}" for p_, t_ in zip(runs.tests_passed, runs.tests_total)], "Decision": runs.decision,
+            "Day": [day(v) for v in steps.date], "Step": [KIND[k][1] for k in steps.kind], "Version": steps.version,
+            "Change": steps.change, "Trained on": [period(v) for v in steps.trained_on],
+            "Against": steps.compared_with.fillna("—"),
+            "PR-AUC": [f"{p_:.3f}" + (f" vs {q_:.3f}" if pd.notna(q_) else " (validation)") for p_, q_ in zip(steps.pr_auc, steps.live_pr_auc)],
+            "Max PSI": [f"{p_:.2f} vs {q_:.2f}" if pd.notna(p_) else "—" for p_, q_ in zip(steps.psi, steps.live_psi)],
+            "Decision": steps.decision,
         })
         st.dataframe(view, hide_index=True, column_config={"Change": st.column_config.TextColumn(width="large")})
     with st.container(border=True):
-        card_head("Version detail", "Pick a version: what changed, why, the decision, its tests and report")
-        by_id = runs.set_index("run_id")
-        rid = st.selectbox("Run", list(runs.run_id)[::-1], key="report_run", label_visibility="collapsed",
-                           format_func=lambda r_: f"{by_id.loc[r_, 'version']} · {by_id.loc[r_, 'decision']} · {r_}")
-        rr = by_id.loc[rid]
+        card_head("Version detail", "Pick a version: what changed and why, the decision, and the evidence behind it")
+        by_v = steps.set_index("version")
+        ver = st.selectbox("Version", list(steps.version)[::-1], key="step", label_visibility="collapsed",
+                           format_func=lambda v_: f"{v_} · {KIND[by_v.loc[v_, 'kind']][1]} · {day(by_v.loc[v_, 'date'])} · {by_v.loc[v_, 'decision']}")
+        rr = by_v.loc[ver]
         l, r = st.columns([1.5, 1])
         with l:
             colour = STATUS["ok"] if rr["decision"] == "Adopted" else STATUS["breach"]
             st.markdown(
                 f"<div class='fc-chk' style='border-color:{colour}; margin-bottom:8px'>"
-                f"<div class='n'>{escape(rr['version'])} · <span style='color:{colour}'>{escape(rr['decision'])}</span></div>"
+                f"<div class='n'>{escape(ver)} · {escape(rr['kind'])} · <span style='color:{colour}'>{escape(rr['decision'])}</span></div>"
                 f"<div class='note'><b>Change</b> {escape(rr['change'])}<br><b>Why</b> {escape(rr['reason'])}"
+                f"<br><b>Trained on</b> {escape(period(rr['trained_on']))}"
                 f"<br><b>Decision</b> {escape(rr['decision_note'])}</div></div>", unsafe_allow_html=True)
-            pos = list(runs.run_id).index(rid)
-            earlier = runs.iloc[:pos]
-            earlier = earlier[earlier.decision == "Adopted"]
-            pv = earlier.iloc[-1] if len(earlier) else None
+            pv = by_v.loc[rr["compared_with"]] if pd.notna(rr["compared_with"]) else None
             changes = []
             if pv is None:
-                changes.append(("Baseline", f"{rr.get('model', '')}, {len(rr.get('feature_list') or [])} features"))
+                changes.append(("Baseline", f"{rr['model']}, {len(rr['feature_list'] or [])} features"))
             else:
-                if rr.get("model") != pv.get("model"):
-                    changes.append(("Model", f"{pv.get('model')} → {rr.get('model')}"))
+                if rr["trained_on"] != pv["trained_on"]:
+                    changes.append(("Data", f"{period(pv['trained_on'])} → {period(rr['trained_on'])}"))
+                if rr["model"] != pv["model"]:
+                    changes.append(("Model", f"{pv['model']} → {rr['model']}"))
                 else:
-                    p0, p1 = pv.get("params") or {}, rr.get("params") or {}
+                    p0, p1 = pv["params"] or {}, rr["params"] or {}
                     for k in sorted(set(p0) | set(p1)):
                         if p0.get(k) != p1.get(k):
                             changes.append(("Parameter", f"{k} {p0.get(k, '—')} → {p1.get(k, '—')}"))
-                f0, f1 = set(pv.get("feature_list") or []), set(rr.get("feature_list") or [])
+                    if pd.notna(rr["trees"]) and rr["trees"] != pv["trees"]:
+                        changes.append(("Trees", f"{pv['trees']:.0f} → {rr['trees']:.0f}"))
+                f0, f1 = set(pv["feature_list"] or []), set(rr["feature_list"] or [])
                 if f1 - f0:
                     changes.append(("Added", ", ".join(FEATURE_NAMES.get(f, f) for f in sorted(f1 - f0))))
                 if f0 - f1:
                     changes.append(("Removed", ", ".join(FEATURE_NAMES.get(f, f) for f in sorted(f0 - f1))))
             if changes:
-                st.markdown("**What changed**" + (f" vs {pv['version']}" if pv is not None else ""))
+                st.markdown("**What changed**" + (f" vs {rr['compared_with']}" if pv is not None else ""))
                 st.markdown("<ul class='fc-grounds'>" + "".join(
                     f"<li><span class='i'>{escape(k)}</span>{escape(str(v))}</li>" for k, v in changes) + "</ul>",
                     unsafe_allow_html=True)
-            tl = rr.get("tests")
-            if isinstance(tl, list) and tl:
+            if rr["kind"] == "Launch" and ADOPTED is not None and isinstance(ADOPTED.get("tests"), list):
                 items = [dict(check=t["test"], value=t["result"], ref="", status="ok" if t["status"] == "pass" else "breach",
-                              note="") for t in tl]
+                              note="") for t in ADOPTED["tests"]]
                 st.markdown(f"<div class='fc-grid fc-checks'>{check_cards(items, with_ref=False)}</div>", unsafe_allow_html=True)
         with r:
-            srch = rr.get("search")
+            srch = rr["search"]
             if isinstance(srch, list) and srch:
                 d = pd.DataFrame(srch)
-                d["setting"] = [f"lr {a:g} · {b} leaves · min {c}" for a, b, c in
+                d["setting"] = [f"lr {a_:g} · {b_} leaves · min {c_}" for a_, b_, c_ in
                                 zip(d.learning_rate, d.max_leaf_nodes, d.min_samples_leaf)]
-                st.markdown("**Parameter search** (validation PR-AUC)")
+                st.markdown("**Parameter search** (PR-AUC on the last training day)")
                 fig = go.Figure(go.Bar(
                     y=d.setting, x=d.valid_pr_auc, orientation="h",
                     marker_color=[MODEL if c_ else MODEL_PALE for c_ in d.chosen],
@@ -799,65 +842,17 @@ def versions() -> None:
                     hovertemplate="%{y}<br>%{x:.3f} with %{customdata} trees<extra></extra>"))
                 fig.update_yaxes(autorange="reversed", showgrid=False)
                 fig.update_xaxes(range=[0, d.valid_pr_auc.max() * 1.3], showticklabels=False)
-                show(style(fig, 230, legend=False), f"ver_search_{rid}")
+                show(style(fig, 230, legend=False), f"ver_search_{ver}")
+            rid = str(rr["report"])
             path = REPORTS / f"{rid}.md"
             if path.exists():
                 text = path.read_text()
-                st.download_button("Download validation report (.md)", text, file_name=f"validation_report_{rid}.md",
-                                   mime="text/markdown")
-                with st.expander("Read the report"):
+                what = "validation report" if rr["kind"] == "Launch" else "timeline report"
+                st.download_button(f"Download {what} (.md)", text, file_name=f"{rid}.md", mime="text/markdown")
+                with st.expander(f"Read the {what}"):
                     st.markdown(md_safe(text))
             else:
                 st.caption("Report file not found.")
-
-
-def refreshes() -> None:
-    if refresh_log is None or refresh_days is None:
-        pending()
-        return
-    d = refresh_days.sort_values("date")
-    x = [day(v) for v in d.date]
-    base = str(ADOPTED.version) if ADOPTED is not None else "v1.0"
-    top = int(d.budget.iloc[0])
-    a, b = st.columns(2)
-    with panel(a, "PR-AUC by test day", f"Scored by the model live that morning · grey = {base} never refreshed"):
-        fig = go.Figure()
-        fig.add_bar(x=x, y=d.frozen_pr_auc, name=f"{base} unchanged", marker_color=RULES,
-                    customdata=np.stack([d.frozen_caught, d.laundering], axis=-1),
-                    hovertemplate=f"{base}: %{{y:.3f}} · %{{customdata[0]}} of %{{customdata[1]}} caught in the top {top}<extra></extra>")
-        fig.add_bar(x=x, y=d.live_pr_auc, name="With refreshes", marker_color=MODEL,
-                    text=[f"{v:.3f}<br>{ver}" for v, ver in zip(d.live_pr_auc, d.live_version)], textposition="outside",
-                    cliponaxis=False, customdata=np.stack([d.live_caught, d.laundering, d.live_version], axis=-1),
-                    hovertemplate=f"%{{customdata[2]}}: %{{y:.3f}} · %{{customdata[0]}} of %{{customdata[1]}} caught in the top {top}<extra></extra>")
-        fig.update_layout(barmode="group")
-        fig.update_yaxes(range=[0, max(d.live_pr_auc.max(), d.frozen_pr_auc.max()) * 1.3])
-        show(style(fig, 260, hover="x unified"), "rf_auc")
-    with panel(b, "Feature drift by test day", "Largest feature PSI · the day vs the model's training days"):
-        fig = go.Figure()
-        for col, name, color in (("frozen", f"{base} unchanged", RULES), ("live", "With refreshes", MODEL)):
-            fig.add_bar(x=x, y=d[f"{col}_psi"], name=name, marker_color=color, customdata=d[f"{col}_psi_feature"],
-                        hovertemplate=f"{name}: %{{y:.2f}} · %{{customdata}}<extra></extra>")
-        fig.add_hline(y=LIMITS["psi"][1], line=dict(color=INK_2, dash="dash", width=1), annotation_text=f"breach {LIMITS['psi'][1]}",
-                      annotation_position="top right", annotation_font_color=INK_2)
-        fig.update_layout(barmode="group")
-        show(style(fig, 260, hover="x unified"), "rf_psi")
-    with st.container(border=True):
-        card_head("Refresh log", "Every refresh: data used, trigger, result against the live model, decision")
-        view = pd.DataFrame({
-            "Version": refresh_log.version, "Trained on": [period(t) for t in refresh_log.trained_on],
-            "Judged on": [day(t) for t in refresh_log.judged_on], "Trigger": refresh_log.trigger,
-            "PR-AUC (new vs live)": [f"{p_:.3f} vs {q_:.3f}" for p_, q_ in zip(refresh_log.pr_auc, refresh_log.live_pr_auc)],
-            "Max PSI (new vs live)": [f"{p_:.2f} vs {q_:.2f}" for p_, q_ in zip(refresh_log.max_feature_psi, refresh_log.live_psi)],
-            "Decision": refresh_log.decision,
-        })
-        st.dataframe(view, hide_index=True, column_config={"Trigger": st.column_config.TextColumn(width="large")})
-        rid = str(refresh_log.run_id.iloc[-1])
-        path = REPORTS / f"{rid}.md"
-        if path.exists():
-            text = path.read_text()
-            st.download_button("Download refresh report (.md)", text, file_name=f"refresh_report_{rid}.md", mime="text/markdown")
-            with st.expander("Read the report"):
-                st.markdown(md_safe(text))
 
 
 # ---------- layout ----------

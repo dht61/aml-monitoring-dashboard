@@ -38,14 +38,18 @@ Monitoring is grouped the way model-risk tools group it: discrimination (how wel
 the scores mean what they say) and stability (whether inputs and outputs shift). Versions are shown the way
 champion/challenger tools show them: the live model, the challengers, and the rule for promoting one.
 
-A model changes in two ways, and the Documentation page shows them separately:
+A model changes in two ways, and the versions are shown as one story that mixes both, in the order they happened:
 
-- **Model changes:** the data stays fixed and the recipe changes (features, settings, model type). Because the data
-  doesn't move, any change in score comes from the change made.
-- **Data refreshes:** the recipe stays fixed and the data moves. New days arrive, the live recipe is retrained on
-  recent days, and it replaces the live model only if it does at least as well on the newest day.
-- Model-risk policies usually treat a retrain with an unchanged design as a minor change with a lighter check. A
-  new design needs full validation. The dashboard follows that split.
+- **New data (data refresh):** the recipe stays the same and the training days move forward.
+- **Model change:** the training days stay the same and one thing in the recipe changes (features, settings or
+  model type).
+- Each step changes exactly one of the two. So when a version wins or loses, it is clear which change did it.
+- The story starts at launch (v1.0, fully validated). Then each test day plays out:
+  - The model live that morning scores the day.
+  - Once the day's labels are in, the live recipe is retrained on the 4 days before it. That is the new-data step.
+  - Then the next change on the list is tried on the same 4 days. That is the model-change step.
+  - Each candidate is judged on that day, which it never trained on, against the model live at that point. The
+    live model then scores the next day.
 
 ## Shared elements
 
@@ -55,8 +59,10 @@ A model changes in two ways, and the Documentation page shows them separately:
   - Every performance number follows the slider.
   - Why: alert capacity is the real constraint in a monitoring team. Accuracy only means something at a stated
     workload.
-- **Header line:** the test period, transfers, laundering count, live model version and current budget.
-  - Why: every number on the page depends on these, so they are stated once.
+- **Header line:** the test period, transfers, laundering count, the version these pages show (v1.0 as launched),
+  the version live now, and the current budget.
+  - Why: every number on the page depends on these, so they are stated once. The Overview, Insights and Alerts
+    pages show v1.0's full validation. The versions that came after it are on the Documentation page.
 - **Four pages:** Overview, Insights, Alerts and Documentation.
   - Why: one subject per page. The Overview links into the other three.
 
@@ -85,9 +91,10 @@ Every card has a Details link to the page that explains it.
 - **Top drivers:** the six features with the largest average SHAP effect.
   - Why: a first look at what the model relies on.
   - Details: Documentation, under Explainability.
-- **Versions:** validation PR-AUC for each model change. Blue means adopted. The subtitle names the live model,
-  which can be a refresh.
-  - Why: shows at a glance that the model is changed deliberately and that changes can be rejected.
+- **Versions:** every version in order, each scored on the new day it was judged on. Blue means adopted. The
+  subtitle names the live model.
+  - Why: shows at a glance that the model is changed deliberately, one step at a time, and that changes can be
+    rejected.
   - Details: Documentation, under Versions.
 - **Status:** failed validation tests and any monitoring check at warning or breach.
   - Why: exceptions only. A reviewer sees what needs attention without reading every check.
@@ -155,50 +162,37 @@ What an investigator sees: which alerts to work, and why each one fired.
 
 ## Documentation
 
-Control first (model changes, then data refreshes), then explanation, then the model itself.
+Control first (the version story), then explanation, then the model itself.
 
-- **Live version, model changes, data refreshes, tests passed:** what is live now, how many changes of each kind
-  were tried and adopted, and the recipe's test result.
-  - Why: the first question in a model review.
-
-Model changes:
-
-- **Rule 1, validation PR-AUC by version:** a version is adopted only if validation PR-AUC doesn't fall below the
-  live version by more than that version's allowance. Some versions need a gain instead. Test PR-AUC is shown as
-  evidence only.
-  - Why: the decision rule is fixed in advance and uses validation only. Choosing on test would make the test
-    result meaningless.
-- **Rule 2, feature drift by version:** the largest feature PSI per version. A version must not make drift worse.
-  - Why: a more accurate model that drifts more would break sooner in production.
-- **Version log:** every version with its change, model, validation and test PR-AUC, drift, tests passed and
-  decision.
+- **Live version, steps after launch, PR-AUC on the last day, launch tests passed:** what is live now, how many
+  steps were tried and how many adopted, whether the live model beats v1.0 left alone, and v1.0's launch result.
+  - Why: the first questions in a model review.
+- **The story:** one card per version, in order. Each card shows the day, whether it was new data or a model
+  change, what changed, PR-AUC against the model it had to beat, and the decision.
+  - Why: the whole history at a glance, read left to right.
+- **Rule 1, PR-AUC on the new day:** each candidate (blue if adopted, grey if not) against a dash for the model it
+  had to beat. Circles are new data, diamonds are model changes. Shading groups each day.
+  - The rule:
+    - A refresh must not score lower than the live model.
+    - A model change has its own allowance. The 72-hour windows and logistic regression may fall by up to 0.01,
+      because they buy stability or simplicity. The parameter search must gain 0.005.
+  - Why: the rule is fixed in advance, and each candidate is judged on a day it never saw.
+- **Rule 2, feature drift:** the largest feature PSI, the day against the model's own training days. A candidate
+  must not drift more than the model it replaces (or must stay under the 0.25 breach line).
+  - Why: a more accurate model that drifts more would break sooner.
+- **Did it pay off?:** each test day, the model live that morning against v1.0 never changed. The hover shows
+  laundering caught in the day's top 300.
+  - Why: the outcome of the whole process. Without the never-changed line there is nothing to compare against.
+- **Version log:** every version with its day, kind, change, training days, the model it was judged against, both
+  rules' numbers and the decision.
   - Why: the audit trail in one place.
 - **Version detail:** for the selected version:
-  - The change, the reason, and the decision written out.
-  - What changed against the last adopted version: model, parameters, features added or removed.
-  - Its 10 tests.
-  - The parameter search, where there was one.
-  - The full validation report, to read or download.
+  - The change, the reason, the training days, and the decision written out.
+  - What changed against the model it was judged against: data, model, parameters, trees, features.
+  - For the launch, its 10 tests.
+  - For the parameter search, each setting's score.
+  - The report, to read or download: the launch validation report, or the timeline report.
   - Why: any decision can be traced back to its evidence.
-
-Data refreshes (the last three days played forward, one day at a time):
-
-- How it runs:
-  - Each test day is scored by the model live that morning.
-  - Once its labels are in, the live recipe is retrained on the 4 days before it. The features, settings and tree
-    count stay the same.
-  - The retrained model is judged against the live model on that day, which neither was trained on, and the
-    winner scores the next day.
-  - Labels are assumed to arrive before the next refresh. In a bank, investigation outcomes take weeks.
-- **PR-AUC by test day:** the model live each day against v1.0 never refreshed. The hover shows laundering caught
-  in the day's top 300.
-  - Why: the outcome of the refresh policy. Without the never-refreshed line there is nothing to compare against.
-- **Feature drift by test day:** the largest feature PSI, each day against the model's own training days, for both.
-  - Why: drift is the usual trigger for a refresh. A model trained on recent days should look more like today's
-    data. This shows whether it does.
-- **Refresh log and report:** each refresh's training days, the day it was judged on, its trigger (a drift breach
-  or the schedule), its results against the live model, and the decision. A report is attached for download.
-  - Why: the same audit trail as model changes, for the change that happens most often in production.
 - **Feature importance:** the average SHAP effect of each feature over 20,000 test transfers, coloured by group
   (transaction, velocity, graph).
   - Why: global explanation. It shows which kinds of evidence the model uses.
@@ -231,7 +225,10 @@ Data refreshes (the last three days played forward, one day at a time):
 - **LIME and partial dependence plots:** SHAP is exact for tree models and adds up to the score. LIME is an
   approximation, and partial dependence is global only.
 - **Model gain importance:** biased towards features with many split points. SHAP importance is consistent.
-- **A full test register and SHAP for every refresh:** the design is unchanged, so a refresh gets the lighter check
-  (performance on the newest day and drift). The full checks stay with model changes.
-- **A growing training window for refreshes:** a sliding 4-day window keeps the training size fixed, so a refresh
-  tests whether more recent data helps, not whether more data does.
+- **A full test register and SHAP for every version after launch:** each step gets the two rules only, on one day.
+  In a bank, a model change would get the full validation that v1.0 had before going live. Here that is left out
+  to keep the story short, and the timeline report says so.
+- **A growing training window:** a sliding 4-day window keeps the training size fixed, so a refresh tests whether
+  more recent data helps, not whether more data does.
+- **Separate views for refreshes and model changes:** they were shown apart at first. One timeline tells the story
+  better: each step follows from the one before.

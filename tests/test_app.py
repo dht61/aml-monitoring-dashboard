@@ -41,12 +41,12 @@ def test_app_runs_and_reacts():
             at.selectbox(key="alert").set_value("A-002").run()
             ok(at)
         if target == "Documentation":
-            assert "Data refreshes" in [m.label for m in at.metric]
-        if target == "Documentation" and "report_run" in keys:
-            runs = at.selectbox(key="report_run").options
-            at.selectbox(key="report_run").set_value(runs[-1]).run()
-            ok(at)
-            print("versions:", runs)
+            assert "Steps after launch" in [m.label for m in at.metric]
+        if target == "Documentation" and "step" in keys:
+            for v in at.selectbox(key="step").options:   # every version's detail renders
+                at.selectbox(key="step").set_value(v).run()
+                ok(at)
+            print("versions:", at.selectbox(key="step").options)
         print("opened:", target, "pending panels:", len(at.info))
 
 if __name__ == "__main__":

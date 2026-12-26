@@ -4,11 +4,13 @@ Builds time-aware velocity and graph features, trains a scikit-learn model on th
 thresholds on the next 2 days, evaluates on the last 3 full days, compares against a rules
 engine tuned on the training days, and writes the dashboard datasets as JSON ({rows, meta}).
 Each run also scores red-flag indicators, runs a validation test suite, appends to the run
-log, writes a validation report, and is adopted or rejected against the last adopted run.
---refresh keeps the live version's recipe and retrains it on newer days, one test day at a time.
+log and writes a validation report. That is the launch version, v1.0.
+--timeline then plays the test days forward: each day, once its labels are in, the live recipe is retrained on
+the newest days (data refresh) and one change to the recipe is tried (model change). Each is judged on that day
+against the live model; the live model scores the next day.
 
-    python pipeline/pipeline.py --version v1.2
-    python pipeline/pipeline.py --refresh
+    python pipeline/pipeline.py
+    python pipeline/pipeline.py --timeline
 """
 import argparse
 import hashlib
@@ -33,48 +35,45 @@ from sklearn.preprocessing import StandardScaler
 
 DAY, HOUR = 86400, 3600
 
-# Each version is one documented change on top of the previous one.
 BASE_PARAMS = dict(learning_rate=0.05, max_leaf_nodes=63, min_samples_leaf=200, l2_regularization=1.0)
-GRID = [  # v1.2 search, on the validation days; the first point is the current setting
+GRID = [  # v1.2 search; the first point is the current setting
     BASE_PARAMS,
     dict(learning_rate=0.1, max_leaf_nodes=31, min_samples_leaf=100, l2_regularization=1.0),
     dict(learning_rate=0.1, max_leaf_nodes=127, min_samples_leaf=200, l2_regularization=1.0),
     dict(learning_rate=0.1, max_leaf_nodes=127, min_samples_leaf=1000, l2_regularization=1.0),
     dict(learning_rate=0.1, max_leaf_nodes=255, min_samples_leaf=500, l2_regularization=1.0),
 ]
-# One model, changed one thing at a time. Each version's rule: how much validation PR-AUC it must gain (or may lose).
+# The launch version, fully validated. Everything after it happens in the timeline (--timeline).
 VERSIONS = {
-    "v1.0": dict(model="gboost", window=None, params=BASE_PARAMS, change="Baseline: gradient boosting",
+    "v1.0": dict(model="gboost", window=None, params=BASE_PARAMS, change="Launch: gradient boosting",
                  reason="Gradient boosting on transaction, velocity and graph features, with starting settings."),
-    "v1.1": dict(model="gboost", window=3 * DAY, params=BASE_PARAMS, min_gain=-0.01,
-                 change="Features: 'to date' counts replaced by 72-hour windows",
-                 reason="v1.0 breached the feature PSI limit: cumulative counts grow with time by construction."),
-    "v1.2": dict(model="gboost", window=None, params="search", min_gain=0.005,
-                 change="Parameters: tree size and learning rate tuned on validation",
-                 reason="The starting settings were never tuned; a small grid on the validation days checks them. "
-                        "Built on v1.0, since v1.1 was rejected. Adopted only if a setting beats the current one by 0.005."),
-    "v1.3": dict(model="logreg", window=None, params=None, min_gain=-0.01,
-                 change="Model: logistic regression instead of gradient boosting",
-                 reason="A simpler, fully linear model is preferred if it is nearly as good (within 0.01 PR-AUC). "
-                        "Built on the adopted version's features."),
 }
+# Model changes tried in the timeline, one per new day, each on top of whatever is live.
+# (version, change, reason, PR-AUC it must gain on the new day; negative = allowed fall)
+CHANGES = [
+    ("v1.1", "Features: 'so far' counts replaced by 72-hour windows",
+     "Counts that run from day one grow with time by construction, so they drift however often the model is refreshed.", -0.01),
+    ("v1.2", "Parameters: tree size and learning rate tuned",
+     "The starting settings were never tuned. A small grid, each setting scored on the last training day.", 0.005),
+    ("v1.3", "Model: logistic regression instead of gradient boosting",
+     "A simpler, fully linear model is preferred if it is nearly as good (within 0.01).", -0.01),
+]
 # Day of week is never used: only 4 training days, and Thursday appears in test but never in training.
 DROP = ["dow"]
 ap_ = argparse.ArgumentParser()
-ap_.add_argument("--version", default="v1.3", choices=list(VERSIONS))
-ap_.add_argument("--refresh", action="store_true", help="retrain the live version on newer days, one day at a time")
+ap_.add_argument("--timeline", action="store_true", help="after launch: each test day, a data refresh then one model change")
 ARGS = ap_.parse_args()
 
 ROOT = Path(__file__).resolve().parents[1]
 RAW = Path(os.environ.get("AML_RAW", ROOT / "data" / "raw"))
 RESULTS = ROOT / "results"
 LIVE = None
-if ARGS.refresh:  # a refresh keeps the live version's recipe
+if ARGS.timeline:  # starts from the launch version
     LIVE = [r for r in map(json.loads, open(RESULTS / "run_log.jsonl")) if r["decision"] == "Adopted"][-1]
-VERSION = LIVE["version"] if LIVE else ARGS.version
+VERSION = "v1.0"
 CFG = VERSIONS[VERSION]
 GENERATED = datetime.now(timezone.utc).isoformat(timespec="seconds")
-RUN_ID = f"{VERSION}-{'refresh-' if LIVE else ''}{datetime.now(timezone.utc):%Y%m%d-%H%M}"
+RUN_ID = f"{'timeline' if LIVE else VERSION}-{datetime.now(timezone.utc):%Y%m%d-%H%M}"
 OUT = RESULTS / "runs" / RUN_ID
 OUT.mkdir(parents=True, exist_ok=True)
 CODE = Path(__file__).read_text()
@@ -312,65 +311,66 @@ def psi(ref, cur, bins=10):
 
 
 log("features")
-F = pd.DataFrame(index=df.index)
 log_amt = np.log10(amt_usd + 1.0)
-F["log_amount_usd"] = log_amt
-F["fmt"] = df["fmt"]
-F["cur_paid"] = df["cur_paid"]
-F["cur_recv"] = df["cur_recv"]
-F["cross_currency"] = (df["cur_paid"] != df["cur_recv"]).astype(int).to_numpy()
-F["same_bank"] = (df["from_bank"] == df["to_bank"]).astype(int).to_numpy()
-F["self_transfer"] = (S == R).astype(int)
-F["hour"] = df["ts"].dt.hour.to_numpy()
-F["dow"] = df["ts"].dt.day_of_week.to_numpy()
-
-# v1.0 counts everything "to date"; from v1.1 those counts use a fixed window instead.
-W = CFG["window"]
-SUF = "sofar" if W is None else f"{W // HOUR}h"
-# sender: outgoing (own role) and incoming history
-F["s_out_1h"] = count_events(S, t, S, t, HOUR)
-F["s_out_24h"] = count_events(S, t, S, t, DAY)
-F[f"s_out_{SUF}"] = count_events(S, t, S, t, W)
-F["s_in_24h"] = count_events(R, t, S, t, DAY)
-F[f"s_in_{SUF}"] = count_events(R, t, S, t, W)
-F["s_sum_out_24h_log"] = np.log10(sum_events(S, t, amt_usd, S, t, DAY) + 1.0)
-F["s_secs_since_prev_out"] = secs_since_last(S, t, S, t)
-s_mean = sum_events(S, t, log_amt, S, t, W) / np.maximum(F[f"s_out_{SUF}"].to_numpy(), 1)
-F["s_amt_vs_usual"] = np.where(F[f"s_out_{SUF}"].to_numpy() > 0, log_amt - s_mean, np.nan)
-# receiver: incoming (own role) and outgoing history
-F["r_in_1h"] = count_events(R, t, R, t, HOUR)
-F["r_in_24h"] = count_events(R, t, R, t, DAY)
-F[f"r_in_{SUF}"] = count_events(R, t, R, t, W)
-F["r_out_24h"] = count_events(S, t, R, t, DAY)
-F[f"r_out_{SUF}"] = count_events(S, t, R, t, W)
-F["r_sum_in_24h_log"] = np.log10(sum_events(R, t, amt_usd, R, t, DAY) + 1.0)
-F["r_secs_since_prev_in"] = secs_since_last(R, t, R, t)
-# graph: counterparties, first-time pair, pass-through
-pair = S * NACC + R
-first = ~pd.Series(pair).duplicated().to_numpy()
-F["first_pair"] = first.astype(int)
-F["s_distinct_payees" if W is None else f"s_new_payees_{SUF}"] = count_events(S[first], t[first], S, t, W)
-F["r_distinct_payers" if W is None else f"r_new_payers_{SUF}"] = count_events(R[first], t[first], R, t, W)
-F["s_new_payees_24h"] = count_events(S[first], t[first], S, t, DAY)
-F["r_new_payers_24h"] = count_events(R[first], t[first], R, t, DAY)
-F["s_secs_since_prev_in"] = secs_since_last(R, t, S, t)
-F["s_pass_ratio"] = F[f"s_out_{SUF}"] / (F[f"s_in_{SUF}"] + 1.0)
-F["r_pass_ratio"] = F[f"r_out_{SUF}"] / (F[f"r_in_{SUF}"] + 1.0)
-
-# graph: PageRank on the training-period transfer graph (past only for valid/test)
+hour_all, dow_all = df["ts"].dt.hour.to_numpy(), df["ts"].dt.day_of_week.to_numpy()
 tr = split == "train"
 hist = tr | (split == "burnin")
-pr_log = pagerank_log(hist)
-F["s_pagerank"] = pr_log[S]
-F["r_pagerank"] = pr_log[R]
-
+pr_log = pagerank_log(hist)   # PageRank on the graph before validation (past only for valid/test)
 CAT = ["fmt", "cur_paid", "cur_recv"]
-for c in CAT:
-    F[c] = pd.Categorical(F[c], categories=sorted(F.loc[tr, c].unique()))
-hour_all, dow_all = F["hour"].to_numpy(), F["dow"].to_numpy()
-F = F.drop(columns=DROP)
-FEATURES = list(F.columns)
 CALENDAR = {"hour", "dow"}
+
+
+def build_features(W):
+    """Model inputs. W=None counts history 'so far' (v1.0); otherwise within the last W seconds."""
+    F = pd.DataFrame(index=df.index)
+    F["log_amount_usd"] = log_amt
+    F["fmt"] = df["fmt"]
+    F["cur_paid"] = df["cur_paid"]
+    F["cur_recv"] = df["cur_recv"]
+    F["cross_currency"] = (df["cur_paid"] != df["cur_recv"]).astype(int).to_numpy()
+    F["same_bank"] = (df["from_bank"] == df["to_bank"]).astype(int).to_numpy()
+    F["self_transfer"] = (S == R).astype(int)
+    F["hour"] = hour_all
+    F["dow"] = dow_all
+    SUF = "sofar" if W is None else f"{W // HOUR}h"
+    # sender: outgoing (own role) and incoming history
+    F["s_out_1h"] = count_events(S, t, S, t, HOUR)
+    F["s_out_24h"] = count_events(S, t, S, t, DAY)
+    F[f"s_out_{SUF}"] = count_events(S, t, S, t, W)
+    F["s_in_24h"] = count_events(R, t, S, t, DAY)
+    F[f"s_in_{SUF}"] = count_events(R, t, S, t, W)
+    F["s_sum_out_24h_log"] = np.log10(sum_events(S, t, amt_usd, S, t, DAY) + 1.0)
+    F["s_secs_since_prev_out"] = secs_since_last(S, t, S, t)
+    s_mean = sum_events(S, t, log_amt, S, t, W) / np.maximum(F[f"s_out_{SUF}"].to_numpy(), 1)
+    F["s_amt_vs_usual"] = np.where(F[f"s_out_{SUF}"].to_numpy() > 0, log_amt - s_mean, np.nan)
+    # receiver: incoming (own role) and outgoing history
+    F["r_in_1h"] = count_events(R, t, R, t, HOUR)
+    F["r_in_24h"] = count_events(R, t, R, t, DAY)
+    F[f"r_in_{SUF}"] = count_events(R, t, R, t, W)
+    F["r_out_24h"] = count_events(S, t, R, t, DAY)
+    F[f"r_out_{SUF}"] = count_events(S, t, R, t, W)
+    F["r_sum_in_24h_log"] = np.log10(sum_events(R, t, amt_usd, R, t, DAY) + 1.0)
+    F["r_secs_since_prev_in"] = secs_since_last(R, t, R, t)
+    # graph: counterparties, first-time pair, pass-through, PageRank
+    first = ~pd.Series(S * NACC + R).duplicated().to_numpy()
+    F["first_pair"] = first.astype(int)
+    F["s_distinct_payees" if W is None else f"s_new_payees_{SUF}"] = count_events(S[first], t[first], S, t, W)
+    F["r_distinct_payers" if W is None else f"r_new_payers_{SUF}"] = count_events(R[first], t[first], R, t, W)
+    F["s_new_payees_24h"] = count_events(S[first], t[first], S, t, DAY)
+    F["r_new_payers_24h"] = count_events(R[first], t[first], R, t, DAY)
+    F["s_secs_since_prev_in"] = secs_since_last(R, t, S, t)
+    F["s_pass_ratio"] = F[f"s_out_{SUF}"] / (F[f"s_in_{SUF}"] + 1.0)
+    F["r_pass_ratio"] = F[f"r_out_{SUF}"] / (F[f"r_in_{SUF}"] + 1.0)
+    F["s_pagerank"] = pr_log[S]
+    F["r_pagerank"] = pr_log[R]
+    for c in CAT:
+        F[c] = pd.Categorical(F[c], categories=sorted(F.loc[tr, c].unique()))
+    return F.drop(columns=DROP)
+
+
+W = CFG["window"]
+F = build_features(W)
+FEATURES = list(F.columns)
 log("version", VERSION, "n features", len(FEATURES))
 
 LABEL = {
@@ -400,121 +400,17 @@ GROUP = {f: ("Graph" if f in {"first_pair", "s_distinct_payees", "r_distinct_pay
              else "Velocity" if f.startswith(("s_", "r_")) else "Transaction") for f in FEATURES}
 
 
-def feature_matrix(cols):
+def feature_matrix(cols, frame=None):
+    frame = F if frame is None else frame
     X = np.empty((n, len(cols)), dtype=np.float32)
     for j, c in enumerate(cols):
         if c in CAT:
-            v = F[c].cat.codes.to_numpy().astype(np.float32)
+            v = frame[c].cat.codes.to_numpy().astype(np.float32)
             v[v < 0] = np.nan
         else:
-            v = F[c].to_numpy(dtype=np.float32)
+            v = frame[c].to_numpy(dtype=np.float32)
         X[:, j] = v
     return X
-
-
-# ----------------------------------------------------------------------------- data refresh (walk forward)
-# Versions change the recipe on fixed data. A refresh keeps the live recipe (features, settings, tree count) and
-# moves the data: once a test day's labels are in, a challenger is retrained on the 4 days before it and judged
-# against the live model on that day, which neither was trained on. Whichever is live then scores the next day.
-# The graph (PageRank) uses every day before the day judged, as in the main run.
-if LIVE:
-    assert CFG["model"] == "gboost", "refresh is for the gradient boosting recipe"
-    REFRESH_DAYS, PSI_LIMIT = 4, 0.25
-    params, trees = LIVE["params"], int(LIVE["trees"])
-    budget = int(json.load(open(RESULTS / "dashboard" / "kpis.json"))["rows"][0]["default_budget_per_day"])
-    y = df["y"].to_numpy()
-    dates = df["date"].to_numpy()
-    X = feature_matrix(FEATURES)
-    js, jr = FEATURES.index("s_pagerank"), FEATURES.index("r_pagerank")
-    NUM = [f for f in FEATURES if f not in CAT and f not in CALENDAR]
-    DATA_SHA = sha256_file(trans_path)
-
-    def graph(m):  # each model scores with the graph it was built with
-        X[:, js], X[:, jr] = m["pr"][S], m["pr"][R]
-
-    def day_stats(m, d):
-        rows = dates == d
-        graph(m)
-        s = m["clf"].predict_proba(X[rows])[:, 1]
-        yy = y[rows]
-        caught = int(yy[np.argsort(-s, kind="stable")[:budget]].sum())
-        worst = max((psi(X[m["train"], j][~np.isnan(X[m["train"], j])], X[rows, j][~np.isnan(X[rows, j])]), LABEL[f])
-                    for j, f in ((FEATURES.index(f), f) for f in NUM))
-        return dict(pr_auc=average_precision_score(yy, s), caught=caught, precision=caught / budget,
-                    psi=worst[0], psi_feature=worst[1])
-
-    live_pkl = RESULTS / "runs" / LIVE["run_id"] / "model.pkl"
-    assert sha256_file(live_pkl)[:16] == LIVE["model_sha"], "live model file does not match the run log"
-    live = dict(version=VERSION, clf=pickle.loads(live_pkl.read_bytes()), pr=pr_log, train=tr,
-                trained_on=f"{days[BURN_IN]} to {days[-N_TEST - N_VALID - 1]}")
-    frozen = live
-    day_rows, refresh_rows = [], []
-    for i, d in enumerate(test_days):
-        a = day_stats(live, d)
-        b = a if frozen is live else day_stats(frozen, d)
-        day_rows.append({"date": d, "live_version": live["version"], "transactions": int((dates == d).sum()),
-                         "laundering": int(y[dates == d].sum()), "budget": budget,
-                         **{f"live_{k}": v for k, v in a.items()}, **{f"frozen_{k}": v for k, v in b.items()}})
-        log("day", d, "live", live["version"], a, "unchanged", b)
-        if i == len(test_days) - 1:
-            break
-        k = days.index(d)
-        tdays = days[k - REFRESH_DAYS:k]
-        trn = np.isin(dates, tdays)
-        new = dict(version=f"{VERSION}.{i + 1}", pr=pagerank_log(dates < d), train=trn, trained_on=f"{tdays[0]} to {tdays[-1]}")
-        graph(new)
-        new["clf"] = HistGradientBoostingClassifier(**params, max_iter=trees, early_stopping=False,
-                                                    random_state=SEED).fit(X[trn], y[trn])
-        c = day_stats(new, d)
-        trigger = (f"Drift breach: {a['psi_feature']} PSI {a['psi']:.2f} for {live['version']} on {d}"
-                   if a["psi"] >= PSI_LIMIT else "Scheduled daily refresh")
-        ok1, ok2 = c["pr_auc"] >= a["pr_auc"], c["psi"] <= max(a["psi"], PSI_LIMIT)
-        decision = "Adopted" if ok1 and ok2 else "Rejected"
-        note = (f"PR-AUC on {d} {c['pr_auc']:.3f} vs {a['pr_auc']:.3f} for {live['version']} (must not be lower): "
-                f"{'ok' if ok1 else 'lower'}. Max feature PSI {c['psi']:.2f} vs {a['psi']:.2f}: {'ok' if ok2 else 'worse'}.")
-        mp = OUT / f"model_{new['version']}.pkl"
-        mp.write_bytes(pickle.dumps(new["clf"]))
-        refresh_rows.append({"version": new["version"], "run_id": RUN_ID, "generated": GENERATED, "recipe": VERSION,
-                             "live_before": live["version"], "trained_on": new["trained_on"], "train_rows": int(trn.sum()),
-                             "graph_to": days[k - 1], "judged_on": d, "trigger": trigger,
-                             "pr_auc": c["pr_auc"], "live_pr_auc": a["pr_auc"], "caught": c["caught"], "live_caught": a["caught"],
-                             "max_feature_psi": c["psi"], "max_feature_psi_name": c["psi_feature"],
-                             "live_psi": a["psi"], "live_psi_name": a["psi_feature"], "decision": decision, "decision_note": note,
-                             "params": params, "trees": trees, "model_sha": sha256_file(mp)[:16], "code_sha": CODE_SHA[:16],
-                             "data_sha": DATA_SHA[:16]})
-        log("refresh", new["version"], decision, note)
-        if decision == "Adopted":
-            live = new
-    write_dataset("refresh_days", day_rows,
-                  f"Each test day scored by the model live that morning, and by {VERSION} never refreshed: PR-AUC, laundering "
-                  f"caught in the day's top {budget}, and the largest feature PSI (the day vs the model's training days).")
-    write_dataset("refresh_log", refresh_rows,
-                  f"Each refresh of the {VERSION} recipe: days trained on, day judged on, trigger, results against the live model, decision.")
-    L = [f"# Data refresh report: {RUN_ID}", "",
-         f"- Recipe: {VERSION} ({CFG['change']}), {trees} trees; " + ", ".join(f"{k_} {v:g}" for k_, v in params.items()) + ".",
-         f"- Each refresh retrains the recipe on the {REFRESH_DAYS} days before the newest labelled day and is judged on that day.",
-         "- Rule: it goes live only if its PR-AUC on that day is at least the live model's, and its largest feature PSI "
-         f"(that day vs its own training days) is no worse than the live model's or under {PSI_LIMIT}.",
-         f"- Generated {GENERATED}. Code {CODE_SHA[:16]}, data {DATA_SHA[:16]}, live model {LIVE['model_sha']} ({LIVE['run_id']}).",
-         "", "## Refreshes", ""]
-    L += [f"- {r['version']}: trained on {r['trained_on']} ({r['train_rows']:,} rows), judged on {r['judged_on']}. "
-          f"Trigger: {r['trigger']}. **{r['decision']}**. {r['decision_note']} Model {r['model_sha']}." for r in refresh_rows]
-    L += ["", f"## Test days (top {budget} of each day reviewed)", ""]
-    L += [f"- {r['date']}: live {r['live_version']} PR-AUC {r['live_pr_auc']:.3f}, caught {r['live_caught']} of {r['laundering']}, "
-          f"max PSI {r['live_psi']:.2f} ({r['live_psi_feature']}); {VERSION} unchanged PR-AUC {r['frozen_pr_auc']:.3f}, "
-          f"caught {r['frozen_caught']}, max PSI {r['frozen_psi']:.2f} ({r['frozen_psi_feature']})." for r in day_rows]
-    L += ["", "## Limits", "",
-          "- Each decision rests on one day (about 500 laundering transfers): this shows the mechanism, not that it is stable.",
-          "- Labels are assumed to arrive before the next refresh. In a bank, investigation outcomes take weeks.",
-          "- A refresh gets a lighter check than a new version (no test register, no SHAP), since the design is unchanged."]
-    report = "\n".join(L) + "\n"
-    (OUT / "report.md").write_text(report)
-    (RESULTS / "reports").mkdir(exist_ok=True)
-    (RESULTS / "reports" / f"{RUN_ID}.md").write_text(report)
-    for name in ("refresh_days", "refresh_log"):
-        shutil.copy(OUT / f"{name}.json", RESULTS / "dashboard" / f"{name}.json")
-    log("done", RUN_ID)
-    raise SystemExit(0)
 
 
 def dur(s):
@@ -625,26 +521,28 @@ class LogReg:
     """Logistic regression: signed-log numerics, median fill + missing flags, one-hot categoricals, standardised."""
     name = "Logistic regression"
 
-    def __init__(self, cols, yy):
+    def __init__(self, cols, yy, frame=None, train=None):
         self.cols = list(cols)
+        frame = F if frame is None else frame
+        tr_ = self.train = tr if train is None else train
         num = [c for c in cols if c not in CAT]
-        Xn = F[num].to_numpy(dtype=np.float64)
+        Xn = frame[num].to_numpy(dtype=np.float64)
         Xn = np.sign(Xn) * np.log1p(np.abs(Xn))
         miss = np.isnan(Xn)
-        Xn = np.where(miss, np.nan_to_num(np.nanmedian(Xn[tr], axis=0)), Xn)
-        mcols = np.where(miss[tr].any(axis=0))[0]
+        Xn = np.where(miss, np.nan_to_num(np.nanmedian(Xn[tr_], axis=0)), Xn)
+        mcols = np.where(miss[tr_].any(axis=0))[0]
         parts, cmap = [Xn, miss[:, mcols].astype(np.float64)], num + [num[j] for j in mcols]
         for c in [c for c in cols if c in CAT]:
-            d = pd.get_dummies(F[c]).to_numpy(dtype=np.float64)
+            d = pd.get_dummies(frame[c]).to_numpy(dtype=np.float64)
             parts.append(d)
             cmap += [c] * d.shape[1]
         X = np.hstack(parts)
         del Xn, miss, parts
-        self.sc = StandardScaler().fit(X[tr])
+        self.sc = StandardScaler().fit(X[tr_])
         self.X = self.sc.transform(X).astype(np.float32)
         del X
         self.cmap = np.array(cmap)
-        self.m = LogisticRegression(max_iter=1000).fit(self.X[tr], yy[tr])
+        self.m = LogisticRegression(max_iter=1000).fit(self.X[tr_], yy[tr_])
         self.trees = None
         self.params = {"C": 1.0, "max_iter": 1000}
         self.search = None
@@ -666,35 +564,38 @@ class GBoost:
     """sklearn HistGradientBoosting; tree count picked on the validation days; SHAP from shap.TreeExplainer."""
     name = "Gradient boosting"
 
-    def __init__(self, cols, yy, params=None, n_iter=None):
+    def __init__(self, cols, yy, params=None, n_iter=None, frame=None, train=None, valid=None):
         self.cols = list(cols)
         self.params = dict(BASE_PARAMS if params is None else params)
         self.search = None
-        X = feature_matrix(cols)
-        self.X = X
+        self.train = tr if train is None else train
+        self.valid = va if valid is None else valid
+        X = feature_matrix(cols, frame)
+        self.X = self.raw = X
         if n_iter is None:
             n_iter, best_ap = self.pick_trees(self.params, yy)
             log("trees chosen on validation", n_iter, "PR-AUC", round(best_ap, 4))
         self.m = HistGradientBoostingClassifier(**self.params, max_iter=n_iter, early_stopping=False,
-                                                random_state=SEED).fit(X[tr], yy[tr])
+                                                random_state=SEED).fit(X[self.train], yy[self.train])
         self.trees = int(self.m.n_iter_)
 
     def pick_trees(self, prm, yy):
         cap = 600 if prm["learning_rate"] <= 0.05 else 300
-        m = HistGradientBoostingClassifier(**prm, max_iter=cap, early_stopping=False, random_state=SEED).fit(self.X[tr], yy[tr])
+        m = HistGradientBoostingClassifier(**prm, max_iter=cap, early_stopping=False,
+                                           random_state=SEED).fit(self.X[self.train], yy[self.train])
         best, best_ap = 10, -1.0
-        for i, pp in enumerate(m.staged_predict_proba(self.X[va])):
+        for i, pp in enumerate(m.staged_predict_proba(self.X[self.valid])):
             if (i + 1) % 10 == 0:
-                a = average_precision_score(y[va], pp[:, 1])
+                a = average_precision_score(y[self.valid], pp[:, 1])
                 if a > best_ap:
                     best, best_ap = i + 1, a
         return best, best_ap
 
     @classmethod
-    def tuned(cls, cols, yy, grid):
+    def tuned(cls, cols, yy, grid, **kw):
         """Fit each grid point, keep the best validation PR-AUC, and record the search."""
-        tmp = cls(cols, yy, params=grid[0])
-        rows = [dict(grid[0], trees=tmp.trees, valid_pr_auc=average_precision_score(y[va], tmp.proba(va)))]
+        tmp = cls(cols, yy, params=grid[0], **kw)
+        rows = [dict(grid[0], trees=tmp.trees, valid_pr_auc=average_precision_score(y[tmp.valid], tmp.proba(tmp.valid)))]
         for g in grid[1:]:
             k, a = tmp.pick_trees(g, yy)
             rows.append(dict(g, trees=k, valid_pr_auc=a))
@@ -706,7 +607,7 @@ class GBoost:
             out = tmp
         else:
             del tmp
-            out = cls(cols, yy, params=grid[best], n_iter=rows[best]["trees"])
+            out = cls(cols, yy, params=grid[best], n_iter=rows[best]["trees"], **kw)
         out.search = rows
         return out
 
@@ -729,14 +630,173 @@ class GBoost:
         return pickle.dumps(self.m)
 
 
-MODEL_CLASS = {"logreg": LogReg, "gboost": GBoost}[CFG["model"]]
+# ----------------------------------------------------------------------------- version timeline
+# One progression from the launch version. Each test day, once its labels are in:
+#   1. data refresh: the live recipe, retrained on the 4 days before that day;
+#   2. model change: the next change in CHANGES, on top of the live recipe, trained on the same 4 days.
+# Each is judged on that day, which neither has trained on, against the model live at that point; the live model
+# then scores the next day. The graph (PageRank) uses every day before the day judged.
+if LIVE:
+    WINDOW_DAYS, PSI_LIMIT = 4, 0.25
+    budget = int(json.load(open(RESULTS / "dashboard" / "kpis.json"))["rows"][0]["default_budget_per_day"])
+    dates = df["date"].to_numpy()
+    DATA_SHA = sha256_file(trans_path)
+
+    # the launch model as saved, scored with the graph it was built on
+    pkl = RESULTS / "runs" / LIVE["run_id"] / "model.pkl"
+    assert sha256_file(pkl)[:16] == LIVE["model_sha"], "launch model file does not match the run log"
+    launch = GBoost.__new__(GBoost)
+    launch.m, launch.cols, launch.train = pickle.loads(pkl.read_bytes()), FEATURES, tr
+    launch.X = launch.raw = feature_matrix(FEATURES)
+    frames = {None: F, 3 * DAY: build_features(3 * DAY)}
+
+    def set_graph(rows):
+        prl = pagerank_log(rows)
+        for fr in frames.values():
+            fr["s_pagerank"], fr["r_pagerank"] = prl[S], prl[R]
+
+    def fit(rc, rows):
+        fr = frames[rc["window"]]
+        cols = list(fr.columns)
+        if rc["model"] == "logreg":
+            m = LogReg(cols, y, frame=fr, train=rows)
+            m.raw = feature_matrix(cols, fr)
+            return m
+        return GBoost(cols, y, params=rc["params"], n_iter=rc["trees"], frame=fr, train=rows)
+
+    def day_stats(m, d):
+        rows = dates == d
+        s_ = m.proba(rows)
+        yy = y[rows]
+        worst = (0.0, "")
+        for j, c in enumerate(m.cols):
+            if c in CAT or c in CALENDAR:
+                continue
+            ref, cur = m.raw[m.train, j], m.raw[rows, j]
+            ref, cur = ref[~np.isnan(ref)], cur[~np.isnan(cur)]
+            if len(ref) and len(cur):
+                worst = max(worst, (psi(ref, cur), LABEL[c]))
+        return dict(pr_auc=average_precision_score(yy, s_), caught=int(yy[np.argsort(-s_, kind="stable")[:budget]].sum()),
+                    psi=worst[0], psi_feature=worst[1])
+
+    live, frozen, live_ver = launch, launch, "v1.0"
+    tries = {}   # refresh attempts per recipe, so names never repeat
+    live_rc = dict(name="v1.0", model="gboost", window=None, params=LIVE["params"], trees=int(LIVE["trees"]),
+                   trained_on=f"{days[BURN_IN]} to {days[-N_TEST - N_VALID - 1]}")
+    steps = [{"step": 0, "date": valid_days[-1], "kind": "Launch", "version": "v1.0", "change": CFG["change"],
+              "reason": CFG["reason"], "trained_on": live_rc["trained_on"], "judged_on": f"{valid_days[0]} to {valid_days[-1]}",
+              "compared_with": None, "pr_auc": LIVE["valid_pr_auc"], "live_pr_auc": None, "caught": None, "live_caught": None,
+              "psi": None, "psi_name": None, "live_psi": None, "live_psi_name": None, "rule": "full validation",
+              "decision": "Adopted", "decision_note": f"Launched after full validation: {LIVE['tests_passed']} of "
+              f"{LIVE['tests_total']} tests passed, validation PR-AUC {LIVE['valid_pr_auc']:.3f}. See its report.",
+              "model": "Gradient boosting", "params": live_rc["params"], "trees": live_rc["trees"], "features": len(FEATURES),
+              "feature_list": FEATURES, "search": None, "model_sha": LIVE["model_sha"], "report": LIVE["run_id"]}]
+
+    def judge(kind, version, rc, m, d, a, change, why, gain, search=None):
+        """Candidate vs the live model on day d; logs the step; True if adopted."""
+        c = day_stats(m, d)
+        ok1, ok2 = c["pr_auc"] >= a["pr_auc"] + gain, c["psi"] <= max(a["psi"], PSI_LIMIT)
+        decision = "Adopted" if ok1 and ok2 else "Rejected"
+        rule = "must not be lower" if gain == 0 else f"needs +{gain:g}" if gain > 0 else f"may fall {-gain:g}"
+        note = (f"PR-AUC on {d} {c['pr_auc']:.3f} vs {a['pr_auc']:.3f} for {live_ver} ({rule}): {'ok' if ok1 else 'not enough'}. "
+                f"Max feature PSI {c['psi']:.2f} vs {a['psi']:.2f}: {'ok' if ok2 else 'worse'}.")
+        mp = OUT / f"model_{version}.pkl"
+        mp.write_bytes(m.dump())
+        steps.append({"step": len(steps), "date": d, "kind": kind, "version": version, "change": change, "reason": why,
+                      "trained_on": rc["trained_on"], "judged_on": d, "compared_with": live_ver,
+                      "pr_auc": c["pr_auc"], "live_pr_auc": a["pr_auc"], "caught": c["caught"], "live_caught": a["caught"],
+                      "psi": c["psi"], "psi_name": c["psi_feature"], "live_psi": a["psi"], "live_psi_name": a["psi_feature"],
+                      "rule": rule, "decision": decision, "decision_note": note, "model": m.name, "params": rc["params"],
+                      "trees": rc["trees"], "features": len(m.cols), "feature_list": m.cols, "search": search,
+                      "model_sha": sha256_file(mp)[:16], "report": RUN_ID})
+        log("step", version, kind, decision, note)
+        return decision == "Adopted", c
+
+    todo, day_rows = list(CHANGES), []
+    for d in test_days:
+        a = day_stats(live, d)   # the morning: the live model scores the day
+        b = a if frozen is live else day_stats(frozen, d)
+        day_rows.append({"date": d, "live_version": live_ver, "transactions": int((dates == d).sum()),
+                         "laundering": int(y[dates == d].sum()), "budget": budget,
+                         **{f"live_{k_}": v for k_, v in a.items()}, **{f"frozen_{k_}": v for k_, v in b.items()}})
+        log("day", d, live_ver, a, "never changed", b)
+        k = days.index(d)
+        tdays = days[k - WINDOW_DAYS:k]
+        rows = np.isin(dates, tdays)
+        set_graph(dates < d)
+        # 1. data refresh: same recipe, newer days
+        tries[live_rc["name"]] = tries.get(live_rc["name"], 0) + 1
+        ver = f"{live_rc['name']}.{tries[live_rc['name']]}"
+        rc = dict(live_rc, trained_on=f"{tdays[0]} to {tdays[-1]}")
+        trigger = (f"Drift breach: {a['psi_feature']} PSI {a['psi']:.2f} for {live_ver} on {d}" if a["psi"] >= PSI_LIMIT
+                   else "Scheduled: a new day of labels")
+        m = fit(rc, rows)
+        ok, c = judge("Data refresh", ver, rc, m, d, a, f"Retrained on {tdays[0]} to {tdays[-1]}", trigger, 0.0)
+        if ok:
+            live, live_rc, live_ver, a = m, rc, ver, c
+        del m
+        # 2. model change: the next one on the list, on top of the live recipe, same days
+        if not todo:
+            continue
+        ver, change, why, gain = todo.pop(0)
+        rc = dict(live_rc, name=ver, trained_on=f"{tdays[0]} to {tdays[-1]}")
+        search = None
+        if ver == "v1.1":
+            rc["window"] = 3 * DAY
+        elif ver == "v1.2":   # each setting trained on the first 3 days, scored on the 4th; the best refit on all 4
+            assert rc["model"] == "gboost"
+            fr = frames[rc["window"]]
+            grid = [rc["params"]] + [g for g in GRID if g != rc["params"]]
+            s_ = GBoost.tuned(list(fr.columns), y, grid, frame=fr, train=np.isin(dates, tdays[:-1]), valid=dates == tdays[-1])
+            rc["params"], rc["trees"], search = s_.params, s_.trees, s_.search
+            del s_
+        elif ver == "v1.3":
+            rc.update(model="logreg", params=None, trees=None)
+        m = fit(rc, rows)
+        ok, c = judge("Model change", ver, rc, m, d, a, change, why, gain, search)
+        if ok:
+            live, live_rc, live_ver, a = m, rc, ver, c
+        del m
+
+    write_dataset("versions", steps, "Every version in order: the launch, then each test day a data refresh and one model change, "
+                  "each judged on that day against the model live at that point.")
+    write_dataset("version_days", day_rows, f"Each test day scored by the model live that morning, and by v1.0 never changed: "
+                  f"PR-AUC, laundering caught in the day's top {budget}, largest feature PSI (the day vs the model's training days).")
+    L = [f"# Version timeline: {RUN_ID}", "",
+         f"- Starts from the launch version v1.0 ({LIVE['run_id']}, model {LIVE['model_sha']}), fully validated: see its report.",
+         f"- Each test day, once its labels are in: a data refresh (the live recipe retrained on the {WINDOW_DAYS} days before it), "
+         "then one model change trained on the same days. Each is judged on that day against the model live at that point. "
+         "The live model then scores the next day.",
+         "- Rule 1: PR-AUC on the day must not fall below the live model's (refresh), or must meet the change's own allowance.",
+         f"- Rule 2: the largest feature PSI (the day vs the model's own training days) must be no worse than the live model's, or under {PSI_LIMIT}.",
+         f"- Generated {GENERATED}. Code {CODE_SHA[:16]}, data {DATA_SHA[:16]}.", "", "## Steps", ""]
+    for r in steps[1:]:
+        L.append(f"- {r['date']} · {r['kind']} · {r['version']}: {r['change']}. Why: {r['reason']}. Trained on {r['trained_on']}. "
+                 f"**{r['decision']}**. {r['decision_note']} Model {r['model_sha']}.")
+        if r["search"]:
+            L += [f"  - {'CHOSEN ' if g['chosen'] else ''}learning_rate {g['learning_rate']:g}, max_leaf_nodes {g['max_leaf_nodes']}, "
+                  f"min_samples_leaf {g['min_samples_leaf']}, {g['trees']} trees: {g['valid_pr_auc']:.3f}" for g in r["search"]]
+    L += ["", f"## Test days (top {budget} of each day reviewed)", ""]
+    L += [f"- {r['date']}: live {r['live_version']} PR-AUC {r['live_pr_auc']:.3f}, caught {r['live_caught']} of {r['laundering']}, "
+          f"max PSI {r['live_psi']:.2f}; v1.0 never changed PR-AUC {r['frozen_pr_auc']:.3f}, caught {r['frozen_caught']}, "
+          f"max PSI {r['frozen_psi']:.2f}." for r in day_rows]
+    L += ["", f"- Live at the end: {live_ver}.", "", "## Limits", "",
+          "- Each decision rests on one day (about 500 laundering transfers): this shows the process, not that it is stable.",
+          "- Labels are assumed to arrive before the next step. In a bank, investigation outcomes take weeks.",
+          "- Here a model change gets the same two checks as a refresh. In a bank it would get the full validation that v1.0 had "
+          "before going live."]
+    report = "\n".join(L) + "\n"
+    (OUT / "report.md").write_text(report)
+    (RESULTS / "reports").mkdir(exist_ok=True)
+    (RESULTS / "reports" / f"{RUN_ID}.md").write_text(report)
+    for name in ("versions", "version_days"):
+        shutil.copy(OUT / f"{name}.json", RESULTS / "dashboard" / f"{name}.json")
+    log("done", RUN_ID, "live", live_ver)
+    raise SystemExit(0)
+
+MODEL_CLASS = GBoost
 log("training", MODEL_CLASS.name, int(tr.sum()), "rows, positives", int(y[tr].sum()))
-if CFG["model"] == "logreg":
-    MDL = LogReg(FEATURES, y)
-elif CFG["params"] == "search":
-    MDL = GBoost.tuned(FEATURES, y, GRID)
-else:
-    MDL = GBoost(FEATURES, y, params=CFG["params"])
+MDL = GBoost(FEATURES, y, params=CFG["params"])
 best_iter = MDL.trees
 model_path = OUT / "model.pkl"
 model_path.write_bytes(MDL.dump())
