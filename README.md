@@ -73,7 +73,7 @@ v1.0 at 300 alerts a day, the budget picked on validation:
 
 - Model: 297 alerts a day on test, 41% of laundering caught, 69% of alerts are laundering. PR-AUC 0.493.
 - Rules (six scenarios tuned on the training days): 688 alerts a day, 2.5% caught, 1.8% of alerts are laundering.
-  PR-AUC 0.020. Rule scores only take a few values, so they can't be cut at exactly 300.
+  PR-AUC 0.020. Their cut is set on validation too (300 a day there); more transfers trip them on the test days.
 - Random ranking would give a PR-AUC of 0.001.
 
 Things a reviewer would push back on:
