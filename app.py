@@ -135,6 +135,8 @@ vdays = load_opt("version_days")    # each test day: the model live that morning
 days_ = load_opt("days")            # each day of data: role in the split, transfers, laundering
 typ = pick("typology_coverage") if (DATA / "typology_coverage.json").exists() else None  # detection by laundering pattern
 seg = pick("segments") if (DATA / "segments.json").exists() else None                  # detection by payment format etc.
+ind = load_opt("indicators")         # red flags: lift and share of laundering on the test days
+combos = load_opt("indicator_combos") # laundering rate by number of red flags firing
 CURRENT = str(kpis.get("current_version", "v1.0")) if LIVE_REC else "v1.0"
 LIVE_SEQ = " → ".join(kpis["live_versions"]) if LIVE_REC else "v1.0"
 
@@ -719,12 +721,12 @@ CHECK = {c_["check"]: c_ for c_ in CHECKS}
 TAB_SUMMARY = {
     "Overview": "Headline performance against the baseline rules at the selected budget, with the key risk drivers, "
                 "version history and open exceptions.",
-    "Insights": "Findings from failed tests and monitoring checks, each with a standard severity and action, and the "
-                "evidence: feature importance across versions, drift, the alert threshold and coverage.",
+    "Insights": "What the analysis shows and the decision each supports (capacity, prioritisation, investigation, model "
+                "development, retraining), control findings with their responses, and feature importance across versions.",
     "Alerts": "A sample alert queue; for each alert, the red flags that triggered it (grounds for suspicion) and its "
               "SHAP score breakdown.",
-    "Documentation": "The version history with the criteria and outcome of every change, validation tests and "
-                     "monitoring checks, explainability, the model card and the baseline rule definitions.",
+    "Documentation": "The version history with the criteria and outcome of every change, the threshold decision, "
+                     "validation tests and monitoring checks, explainability, the model card and the baseline rules.",
 }
 SPLIT_USE = {"Burn-in": "Feature history only", "Train": "Model fitting", "Validation": "Threshold and tree count",
              "Test": "All reported results"}
@@ -924,19 +926,170 @@ def findings() -> list[list]:
     return sorted(rows, key=lambda r: r[0][0] != "breach")
 
 
+# Analytical insights: what the analysis shows and the decision it supports. The decision rules are written once:
+MAX_REVIEWS_PER_CASE = 5   # capacity: an extra block of alerts is worth staffing if it needs at most 5 reviews per case
+PRIORITY_PRECISION = 0.90  # prioritisation: a band of alerts this precise is worked first
+GUIDE_LIFT, GUIDE_SHARE = 3, 0.05  # investigator guidance: red flags 3x+ the base rate, present in 5%+ of laundering
+CANDIDATE_RATIO, CANDIDATE_ALERTED = 10, 0.5  # model change candidate: a signal 10x+ the base rate, under half alerted
+
+
+def capacity_steps() -> pd.DataFrame:
+    """For each step up in budget: extra alerts and extra detections over the test days."""
+    m = op[op.method == "model"].sort_values("budget_per_day").reset_index(drop=True)
+    out = []
+    for i_ in range(1, len(m)):
+        a_, b_ = m.iloc[i_ - 1], m.iloc[i_]
+        da, dc = b_.test_alerts - a_.test_alerts, b_.caught - a_.caught
+        out.append(dict(frm=int(a_.budget_per_day), to=int(b_.budget_per_day), extra_alerts=da, extra_caught=dc,
+                        share=dc / da if da else 0.0, reviews=da / dc if dc else np.inf,
+                        det_from=a_.recall, det_to=b_.recall))
+    return pd.DataFrame(out)
+
+
+def recommended_budget() -> tuple[int, pd.DataFrame]:
+    cs = capacity_steps()
+    rec = DEFAULT_BUDGET
+    for r in cs[cs.frm >= DEFAULT_BUDGET].itertuples():
+        if r.reviews > MAX_REVIEWS_PER_CASE:
+            break
+        rec = r.to
+    return rec, cs
+
+
+def analytical_insights() -> list[list]:
+    """Area, insight, decision, evidence. Every figure is computed; the decision follows the rules above."""
+    out = []
+    n_days = int(kpis.test_days)
+    rec, cs = recommended_budget()
+    up = cs[cs.frm >= DEFAULT_BUDGET]
+    if len(up):
+        s1 = up.iloc[0]
+        stop = up[up.frm >= rec].iloc[0] if (up.frm >= rec).any() else None
+        insight = (f"Raising capacity from {s1.frm} to {s1.to} alerts a day adds {s1.extra_caught / n_days:.0f} detections a "
+                   f"day ({pct(s1.det_from)} to {pct(s1.det_to)} of laundering) at {s1.reviews:.1f} reviews per extra case")
+        insight += (f"; from {stop.frm} to {stop.to} it takes {stop.reviews:.1f}." if stop is not None else ".")
+        r_row = op[(op.method == "model") & (op.budget_per_day == rec)].iloc[0]
+        decision = (f"Consider {rec} alerts a day if capacity allows: detection {pct(at_budget('model', DEFAULT_BUDGET).recall)} "
+                    f"to {pct(r_row.recall)}. Beyond {rec}, each extra case needs more than {MAX_REVIEWS_PER_CASE} reviews."
+                    if rec > DEFAULT_BUDGET else
+                    f"Hold at {DEFAULT_BUDGET} alerts a day: the next block needs {s1.reviews:.1f} reviews per extra case, "
+                    f"above the limit of {MAX_REVIEWS_PER_CASE}.")
+        out.append(["Capacity", insight, decision, "Value of extra capacity"])
+    m = op[op.method == "model"].set_index("budget_per_day")
+    edges = [b_ for b_ in range(0, DEFAULT_BUDGET + 1, 100) if b_ == 0 or b_ in m.index]
+    if len(edges) >= 3:
+        bands = []
+        for a_, b_ in zip(edges[:-1], edges[1:]):
+            ca = m.loc[a_].caught if a_ else 0
+            aa = m.loc[a_].test_alerts if a_ else 0
+            bands.append((a_, b_, (m.loc[b_].caught - ca) / max(m.loc[b_].test_alerts - aa, 1)))
+        parts = [f"{pct(p_)} in the {'first' if k == 0 else ('last' if k == len(bands) - 1 else 'next')} 100"
+                 for k, (_, _, p_) in enumerate(bands)]
+        top_n = sum(1 for *_, p_ in bands if p_ >= PRIORITY_PRECISION) * 100
+        out.append(["Prioritisation", "Share of alerts that are laundering, in score order: " + "; ".join(parts) + " a day.",
+                    (f"Work alerts in score order and review the first {top_n} a day first; " if top_n else
+                     "Work alerts in score order; ") +
+                    f"the last band ({pct(bands[-1][2])}) is the first to defer when capacity is short.",
+                    "Value of extra capacity"])
+    if ind is not None:
+        g = ind[(ind.test_lift >= GUIDE_LIFT) & (ind.test_recall >= GUIDE_SHARE)].sort_values("test_lift", ascending=False)
+        drivers = ", ".join(sg.sort_values("rank").head(3).label)
+        if len(g):
+            flags = "; ".join(f"{r.indicator} ({r.test_lift:.0f}x the base rate, in {pct(r.test_recall)} of laundering)"
+                              for r in g.itertuples())
+            out.append(["Investigation", f"Red flags most associated with laundering on the test days: {flags}. The current "
+                        f"model weighs {drivers} most.",
+                        f"Investigator guidance: review the {', '.join(g.indicator).lower()} evidence first, and check "
+                        f"{drivers} on every alert.", "Red flags by lift"])
+    if combos is not None and len(combos):
+        top = combos.iloc[-1]
+        base = float(kpis.laundering_rate_pct) / 100
+        ratio = top.rate / base if base else 0
+        out.append(["Model development", f"Transfers with {top.indicators} red flags are {pct(top.rate)} laundering, "
+                    f"{ratio:.0f}x the average, yet the model alerts {pct(top.model_alerted)} of them (launch evaluation).",
+                    "Candidate for the next model change: add the red-flag count as a feature, assessed as a challenger."
+                    if ratio >= CANDIDATE_RATIO and top.model_alerted < CANDIDATE_ALERTED else
+                    "No change: the model already reflects the concentration of red flags.", "Red flags by lift"])
+    if vdays is not None:
+        d = vdays[vdays.live_version != vdays.live_version.iloc[0]]
+        if len(d):
+            gain, base_ = int((d.live_caught - d.frozen_caught).sum()), int(d.frozen_caught.sum())
+            out.append(["Retraining", f"On the days after the first retrain, the live model detected {gain} more laundering "
+                        f"transfers than v1.0 left unchanged ({gain / base_:+.0%}, top {int(d.budget.iloc[0])} a day).",
+                        "Keep daily retraining as the default, promoted on schedule." if gain > 0 else
+                        "Review the retraining schedule: retraining did not improve detection.", "Feature drift"])
+    return out
+
+
+def capacity_chart(height: int) -> go.Figure:
+    rec, cs = recommended_budget()
+    cs = cs[cs.frm >= 100]
+    x = [f"{a_:,}→{b_:,}" for a_, b_ in zip(cs.frm, cs.to)]
+    col = [MODEL if (b_ <= rec and a_ >= DEFAULT_BUDGET) else (MODEL_PALE if b_ <= DEFAULT_BUDGET else RULES)
+           for a_, b_ in zip(cs.frm, cs.to)]
+    fig = go.Figure(go.Bar(x=x, y=cs.share, marker_color=col, customdata=np.stack([cs.reviews, cs.extra_caught], axis=-1),
+                           hovertemplate="%{x} a day: %{y:.0%} of the extra alerts are laundering<br>%{customdata[0]:.1f} "
+                                         "reviews per extra case<extra></extra>"))
+    fig.add_hline(y=1 / MAX_REVIEWS_PER_CASE, line=dict(color=INK_2, dash="dash", width=1),
+                  annotation_text=f"limit: {MAX_REVIEWS_PER_CASE} reviews per case", annotation_position="top right",
+                  annotation_font_color=INK_2)
+    fig.update_yaxes(tickformat=".0%", range=[0, 1.05], title="Extra alerts that are laundering")
+    fig.update_xaxes(title="Budget step (alerts a day)", tickangle=-30)
+    return style(fig, height, legend=False)
+
+
+def redflag_chart(height: int) -> go.Figure:
+    t = ind[ind.test_lift > 0].sort_values("test_lift")
+    guide = (t.test_lift >= GUIDE_LIFT) & (t.test_recall >= GUIDE_SHARE)
+    fig = go.Figure(go.Bar(y=t.indicator, x=t.test_lift, orientation="h", marker_color=[MODEL if g_ else RULES for g_ in guide],
+                           customdata=t.test_recall, text=[f"{v:.1f}x" for v in t.test_lift], textposition="outside",
+                           cliponaxis=False, hovertemplate="%{y}: %{x:.1f}x the base rate · in %{customdata:.0%} of laundering"
+                                                           "<extra></extra>"))
+    fig.add_vline(x=1, line=dict(color=INK_2, dash="dash", width=1))
+    fig.update_xaxes(type="log", title="Laundering rate when the flag fires, against the base rate (log scale)")
+    fig.update_yaxes(showgrid=False)
+    return style(fig, height, legend=False)
+
+
 def insights() -> None:
+    rows_a = analytical_insights()
     rows = findings()
     n_high = sum(r[0][1] == "High" for r in rows)
     imp = lineage_importance()
     top = (CURRENT, sg.sort_values("rank").iloc[0].label) if len(sg) else None
+    rec, _ = recommended_budget()
     kpi_row([
-        dict(label="Findings", value=str(len(rows)), help="Failed validation tests and monitoring checks outside their limits."),
-        dict(label="High severity", value=str(n_high), help="Failed tests and breaches: immediate, escalated."),
-        dict(label="Medium severity", value=str(len(rows) - n_high), help="Warnings: act by the next periodic review."),
+        dict(label="Recommended capacity", value=f"{rec:,} a day",
+             delta=(f"{(at_budget('model', rec).recall - at_budget('model', DEFAULT_BUDGET).recall) * 100:+.0f} pts detection"
+                    if rec != DEFAULT_BUDGET else "hold at current"), color="off",
+             help=f"Highest budget where each extra block of alerts needs at most {MAX_REVIEWS_PER_CASE} reviews per extra case."),
+        dict(label="Insights", value=str(len(rows_a)), help="Findings from the analysis, each with the decision it supports."),
+        dict(label="Control findings", value=str(len(rows)), delta=f"{n_high} high severity", color="off",
+             help="Failed validation tests and monitoring checks outside their limits."),
         dict(label="Top risk driver", value=top[1] if top else "—", delta=f"current model {top[0]}" if top else None, color="off",
-             help="The most important feature of the live model, by mean absolute SHAP."),
+             help="The most important feature of the current model, by mean absolute SHAP."),
     ])
-    with panel(st.container(), "Findings and responses",
+    with panel(st.container(), "Insights and decisions",
+               "What the analysis shows and the decision it supports · every figure is computed and every decision follows "
+               "a rule set in advance"):
+        st.markdown(table_html(["Area", "Insight", "Decision", "Evidence"], rows_a, widths=[12, 46, 30, 12]),
+                    unsafe_allow_html=True)
+        st.caption(f"**Decision rules.** Capacity: staff an extra block of alerts only if it needs at most "
+                   f"{MAX_REVIEWS_PER_CASE} reviews per extra case found. Prioritisation: bands at least "
+                   f"{PRIORITY_PRECISION:.0%} laundering are worked first. Investigator guidance: red flags at least "
+                   f"{GUIDE_LIFT}x the base rate and present in at least {GUIDE_SHARE:.0%} of laundering. Model change "
+                   f"candidate: a signal at least {CANDIDATE_RATIO}x the base rate that the model alerts less than "
+                   f"{CANDIDATE_ALERTED:.0%} of the time.")
+    a, b = st.columns(2)
+    with panel(a, "Value of extra capacity", f"{'Live record' if LIVE_REC else 'Test days'} · share of each extra block of "
+               "alerts that is laundering · pale = within the current budget, blue = recommended step"):
+        show(capacity_chart(330), "in_capacity")
+    with panel(b, "Red flags by lift", "Test days · blue = flags in the investigator guidance"):
+        if ind is None:
+            pending()
+        else:
+            show(redflag_chart(330), "in_flags")
+    with panel(st.container(), "Control findings and responses",
                "Every failed validation test and monitoring check outside its limits · severity, urgency and response follow "
                "the decision policy below"):
         st.markdown(table_html(["Severity", "Check", "Source", "Result", "Urgency", "Response", "Status"], rows, bold=1,
@@ -966,12 +1119,12 @@ def insights() -> None:
                 pending()
             else:
                 show(typology_chart(300), "in_typ")
-    with panel(st.container(), "Threshold decision",
-               f"Validation days · F1 is highest at {DEFAULT_BUDGET} alerts per day, set as the default"):
-        show(threshold_chart(320), "in_threshold")
 
 
 def validation_monitoring() -> None:
+    with panel(st.container(), "Threshold decision",
+               f"Validation days, v1.0 at launch · F1 is highest at {DEFAULT_BUDGET} alerts per day, set as the default"):
+        show(threshold_chart(300), "doc_threshold")
     with panel(st.container(), "Validation tests",
                (f"{N_PASS} of {len(vtests)} passed · run once on v1.0 before launch · criteria are illustrative and would be "
                 "agreed with model risk") if vtests is not None else None):
