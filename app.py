@@ -589,8 +589,8 @@ def introduction() -> None:
                 if r.kind == "Launch":
                     items.append(f"{r.version} launched after full validation")
                     continue
-                what = (f"Scheduled retrain on {period(r.trained_on)}" if r.kind == "Data refresh"
-                        else f"Model change, {str(r.change).split(': ', 1)[-1]}")
+                what = (f"Retrained on data from {period(r.trained_on)}" if r.kind == "Data refresh"
+                        else f"Model change – {str(r.change).split(': ', 1)[-1]}")
                 items.append(f"{what}: {r.version} promoted" if r.outcome == "Promoted" else
                              f"{what}: {r.version} not promoted; {r.compared_with} retained")
             lines.append(f"- **{day(d, False)}**\n" + "\n".join(f"  - {t}" for t in items))
