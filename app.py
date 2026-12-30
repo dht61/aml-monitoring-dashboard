@@ -78,9 +78,14 @@ st.markdown(
 
 # ---------- data ----------
 @st.cache_data
-def load(name: str) -> pd.DataFrame:
+def _read(name: str, mtime: float) -> pd.DataFrame:
     with open(DATA / f"{name}.json") as f:
         return pd.DataFrame(json.load(f)["rows"])
+
+
+def load(name: str) -> pd.DataFrame:
+    # the file's modification time is part of the cache key, so new data shows up without a restart
+    return _read(name, (DATA / f"{name}.json").stat().st_mtime).copy()
 
 
 def load_opt(name: str) -> pd.DataFrame | None:
