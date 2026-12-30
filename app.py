@@ -706,7 +706,7 @@ def overview() -> None:
     with panel(b, "Alert outcomes", "Test days combined · blue = correct outcome", ("Alerts", "alerts")):
         outcomes_grid()
     a, b, c3 = st.columns(3)
-    with panel(a, "Key risk drivers", "Feature importance over 20,000 test transfers", ("Documentation", "explain")):
+    with panel(a, "Key risk drivers", "v1.0 at launch · feature importance over 20,000 test transfers", ("Documentation", "explain")):
         show(shap_bars(6, 360), "ov_shap")
     with panel(b, "Version history", f"PR-AUC when assessed · blue = promoted · live {LIVE_VERSION}", ("Documentation", "versions")):
         if steps is None:
