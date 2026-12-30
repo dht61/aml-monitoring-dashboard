@@ -118,8 +118,8 @@ Every card has a Details link to the page that explains it.
     Counts over 100,000 are abbreviated (1.34M) so every card lines up.
   - Why: the confusion matrix in plain words. It is the trade-off behind the four headline numbers.
   - Details: Alerts.
-- **Feature importance:** the six features with the largest mean absolute SHAP value. Named for what it is: SHAP
-  explains each transfer; averaging the size of each feature's contribution over many transfers gives importance.
+- **Key risk drivers:** the six most important features over 20,000 test transfers. Importance is the average size
+  of each feature's SHAP contribution: SHAP explains each transfer, and averaging over many gives importance.
   - Why: a first look at what the model relies on.
   - Details: Documentation, under Explainability.
 - **Version history:** every version in order, each scored on the day it was assessed. Blue means promoted. The

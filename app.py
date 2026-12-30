@@ -601,7 +601,7 @@ CHECK = {c_["check"]: c_ for c_ in CHECKS}
 
 # ---------- Introduction: what this is, the approach, the version story, and where each part is ----------
 TAB_SUMMARY = {
-    "Overview": "Headline performance against the baseline rules at the selected budget, with feature importance, "
+    "Overview": "Headline performance against the baseline rules at the selected budget, with the key risk drivers, "
                 "version history and open exceptions.",
     "Insights": "Out-of-time ranking quality, calibration and stability, the evidence behind the alert threshold, the "
                 "validation test register and monitoring checks.",
@@ -704,7 +704,7 @@ def overview() -> None:
     with panel(b, "Alert outcomes", "Test days combined · blue = correct outcome", ("Alerts", "alerts")):
         outcomes_grid()
     a, b, c3 = st.columns(3)
-    with panel(a, "Feature importance", "Mean absolute SHAP value, 20,000 test transfers", ("Documentation", "explain")):
+    with panel(a, "Key risk drivers", "Feature importance over 20,000 test transfers", ("Documentation", "explain")):
         show(shap_bars(6, 360), "ov_shap")
     with panel(b, "Version history", f"PR-AUC when assessed · blue = promoted · live {LIVE_VERSION}", ("Documentation", "versions")):
         if steps is None:
