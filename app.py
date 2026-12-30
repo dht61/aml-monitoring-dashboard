@@ -926,7 +926,8 @@ def findings() -> list[list]:
     return sorted(rows, key=lambda r: r[0][0] != "breach")
 
 
-# Analytical insights: what the analysis shows and the decision it supports. The decision rules are written once:
+# Analytical insights: what the analysis shows and the recommendation it supports, each following an established
+# method and going to an owner for decision. The recommendation rules are written once, like a tuning policy:
 MAX_REVIEWS_PER_CASE = 5   # capacity: an extra block of alerts is worth staffing if it needs at most 5 reviews per case
 PRIORITY_PRECISION = 0.90  # prioritisation: a band of alerts this precise is worked first
 GUIDE_LIFT, GUIDE_SHARE = 3, 0.05  # investigator guidance: red flags 3x+ the base rate, present in 5%+ of laundering
@@ -957,7 +958,8 @@ def recommended_budget() -> tuple[int, pd.DataFrame]:
 
 
 def analytical_insights() -> list[list]:
-    """Area, insight, decision, evidence. Every figure is computed; the decision follows the rules above."""
+    """Area, insight, recommendation, owner, basis, evidence. Every figure is computed; the recommendation follows the
+    rules above and goes to the owner for decision."""
     out = []
     n_days = int(kpis.test_days)
     rec, cs = recommended_budget()
@@ -965,8 +967,9 @@ def analytical_insights() -> list[list]:
     if len(up):
         s1 = up.iloc[0]
         stop = up[up.frm >= rec].iloc[0] if (up.frm >= rec).any() else None
-        insight = (f"Raising capacity from {s1.frm} to {s1.to} alerts a day adds {s1.extra_caught / n_days:.0f} detections a "
-                   f"day ({pct(s1.det_from)} to {pct(s1.det_to)} of laundering) at {s1.reviews:.1f} reviews per extra case")
+        insight = (f"Below the line: raising capacity from {s1.frm} to {s1.to} alerts a day adds {s1.extra_caught / n_days:.0f} "
+                   f"detections a day ({pct(s1.det_from)} to {pct(s1.det_to)} of laundering); the extra alerts are "
+                   f"{pct(s1.share)} productive, {s1.reviews:.1f} reviews per extra case")
         insight += (f"; from {stop.frm} to {stop.to} it takes {stop.reviews:.1f}." if stop is not None else ".")
         r_row = op[(op.method == "model") & (op.budget_per_day == rec)].iloc[0]
         decision = (f"Consider {rec} alerts a day if capacity allows: detection {pct(at_budget('model', DEFAULT_BUDGET).recall)} "
@@ -974,7 +977,8 @@ def analytical_insights() -> list[list]:
                     if rec > DEFAULT_BUDGET else
                     f"Hold at {DEFAULT_BUDGET} alerts a day: the next block needs {s1.reviews:.1f} reviews per extra case, "
                     f"above the limit of {MAX_REVIEWS_PER_CASE}.")
-        out.append(["Capacity", insight, decision, "Value of extra capacity"])
+        out.append(["Capacity", insight, decision, "Head of transaction monitoring", "Above/below-the-line tuning",
+                    "Value of extra capacity"])
     m = op[op.method == "model"].set_index("budget_per_day")
     edges = [b_ for b_ in range(0, DEFAULT_BUDGET + 1, 100) if b_ == 0 or b_ in m.index]
     if len(edges) >= 3:
@@ -990,7 +994,7 @@ def analytical_insights() -> list[list]:
                     (f"Work alerts in score order and review the first {top_n} a day first; " if top_n else
                      "Work alerts in score order; ") +
                     f"the last band ({pct(bands[-1][2])}) is the first to defer when capacity is short.",
-                    "Value of extra capacity"])
+                    "Investigations lead", "Risk-based alert prioritisation", "Value of extra capacity"])
     if ind is not None:
         g = ind[(ind.test_lift >= GUIDE_LIFT) & (ind.test_recall >= GUIDE_SHARE)].sort_values("test_lift", ascending=False)
         drivers = ", ".join(sg.sort_values("rank").head(3).label)
@@ -1000,7 +1004,7 @@ def analytical_insights() -> list[list]:
             out.append(["Investigation", f"Red flags most associated with laundering on the test days: {flags}. The current "
                         f"model weighs {drivers} most.",
                         f"Investigator guidance: review the {', '.join(g.indicator).lower()} evidence first, and check "
-                        f"{drivers} on every alert.", "Red flags by lift"])
+                        f"{drivers} on every alert.", "Investigations lead", "Typology red-flag indicators", "Red flags by lift"])
     if combos is not None and len(combos):
         top = combos.iloc[-1]
         base = float(kpis.laundering_rate_pct) / 100
@@ -1009,7 +1013,8 @@ def analytical_insights() -> list[list]:
                     f"{ratio:.0f}x the average, yet the model alerts {pct(top.model_alerted)} of them (launch evaluation).",
                     "Candidate for the next model change: add the red-flag count as a feature, assessed as a challenger."
                     if ratio >= CANDIDATE_RATIO and top.model_alerted < CANDIDATE_ALERTED else
-                    "No change: the model already reflects the concentration of red flags.", "Red flags by lift"])
+                    "No change: the model already reflects the concentration of red flags.", "Model owner",
+                    "Champion–challenger", "Red flags by lift"])
     if vdays is not None:
         d = vdays[vdays.live_version != vdays.live_version.iloc[0]]
         if len(d):
@@ -1017,7 +1022,8 @@ def analytical_insights() -> list[list]:
             out.append(["Retraining", f"On the days after the first retrain, the live model detected {gain} more laundering "
                         f"transfers than v1.0 left unchanged ({gain / base_:+.0%}, top {int(d.budget.iloc[0])} a day).",
                         "Keep daily retraining as the default, promoted on schedule." if gain > 0 else
-                        "Review the retraining schedule: retraining did not improve detection.", "Feature drift"])
+                        "Review the retraining schedule: retraining did not improve detection.", "Model owner",
+                        "Ongoing monitoring (SR 11-7)", "Feature drift"])
     return out
 
 
@@ -1062,19 +1068,21 @@ def insights() -> None:
         dict(label="Recommended capacity", value=f"{rec:,} a day",
              delta=(f"{(at_budget('model', rec).recall - at_budget('model', DEFAULT_BUDGET).recall) * 100:+.0f} pts detection"
                     if rec != DEFAULT_BUDGET else "hold at current"), color="off",
-             help=f"Highest budget where each extra block of alerts needs at most {MAX_REVIEWS_PER_CASE} reviews per extra case."),
-        dict(label="Insights", value=str(len(rows_a)), help="Findings from the analysis, each with the decision it supports."),
+             help=f"Below-the-line analysis: the highest budget where each extra block of alerts needs at most "
+                  f"{MAX_REVIEWS_PER_CASE} reviews per extra case."),
+        dict(label="Recommendations", value=str(len(rows_a)), help="Findings from the analysis, each with a recommendation for its owner."),
         dict(label="Control findings", value=str(len(rows)), delta=f"{n_high} high severity", color="off",
              help="Failed validation tests and monitoring checks outside their limits."),
         dict(label="Top risk driver", value=top[1] if top else "—", delta=f"current model {top[0]}" if top else None, color="off",
              help="The most important feature of the current model, by mean absolute SHAP."),
     ])
-    with panel(st.container(), "Insights and decisions",
-               "What the analysis shows and the decision it supports · every figure is computed and every decision follows "
-               "a rule set in advance"):
-        st.markdown(table_html(["Area", "Insight", "Decision", "Evidence"], rows_a, widths=[12, 46, 30, 12]),
-                    unsafe_allow_html=True)
-        st.caption(f"**Decision rules.** Capacity: staff an extra block of alerts only if it needs at most "
+    with panel(st.container(), "Insights and recommendations",
+               "What the analysis shows and what it recommends · each follows an established method and goes to its owner "
+               "for decision"):
+        st.markdown(table_html(["Area", "Insight", "Recommendation", "Owner", "Basis", "Evidence"], rows_a,
+                               widths=[9, 33, 26, 10, 11, 11]), unsafe_allow_html=True)
+        st.caption(f"**Recommendation rules**, set in advance like a tuning policy. Capacity (below-the-line productivity): "
+                   f"staff an extra block of alerts only if it needs at most "
                    f"{MAX_REVIEWS_PER_CASE} reviews per extra case found. Prioritisation: bands at least "
                    f"{PRIORITY_PRECISION:.0%} laundering are worked first. Investigator guidance: red flags at least "
                    f"{GUIDE_LIFT}x the base rate and present in at least {GUIDE_SHARE:.0%} of laundering. Model change "

@@ -155,22 +155,24 @@ Every card has a Details link to the page that explains it.
 
 ## Insights
 
-What the analysis shows and the decision it supports, then the control findings and their responses. Every figure is
+What the analysis shows and what it recommends, then the control findings and their responses. Every figure is
 computed from the data; every decision follows a rule written once, like the limits.
 
-- **Recommended capacity, Insights, Control findings, Top risk driver:** the budget the capacity rule recommends, the
+- **Recommended capacity, Recommendations, Control findings, Top risk driver:** the budget the capacity rule recommends, the
   number of insights, control findings with the number of high severity, and the current model's top feature.
-- **Insights and decisions:** one row per area, with the insight, the decision and where the evidence is.
-  - Capacity: what each extra block of alerts adds, in detections and reviews per extra case. Rule: staff an extra
-    block only if it needs at most 5 reviews per case found.
-  - Prioritisation: the share of alerts that are laundering in each band of 100, in score order. Rule: bands at least
-    90% laundering are worked first; the last band is the first to defer.
-  - Investigation: red flags most associated with laundering (at least 3x the base rate and in at least 5% of
-    laundering), and the current model's top drivers. Decision: investigator guidance.
-  - Model development: signals far above the base rate that the model rarely alerts (10x, under half). Decision: a
-    candidate for the next model change.
-  - Retraining: detections of the live model against v1.0 left unchanged. Decision: keep or review daily retraining.
-  - Why: insights are findings that lead to a decision a manager or investigator can act on, not a copy of the metrics.
+- **Insights and recommendations:** one row per area: insight, recommendation, owner, basis (the established method
+  it follows) and evidence. The analysis recommends; the owner decides.
+  - Capacity, by above/below-the-line tuning, the standard method for AML monitoring thresholds: the productivity of
+    each extra block of alerts against a floor (at most 5 reviews per case found). Owner: head of transaction monitoring.
+  - Prioritisation, by risk-based alert prioritisation: bands of 100 in score order; bands at least 90% laundering
+    are worked first. Owner: investigations lead.
+  - Investigation, by typology red-flag indicators: flags at least 3x the base rate and in at least 5% of laundering,
+    with the current model's top drivers. Owner: investigations lead.
+  - Model development, by champion–challenger: signals 10x the base rate that the model alerts less than half the
+    time become challenger candidates. Owner: model owner.
+  - Retraining, by ongoing monitoring (SR 11-7): live model against v1.0 left unchanged. Owner: model owner.
+  - Why: every figure is computed, every recommendation follows a rule set in advance, and each names the method and
+    the person who decides, as in a bank's governance.
 - **Value of extra capacity:** for each budget step, the share of the extra alerts that is laundering, with the
   5-reviews-per-case limit. Evidence for the capacity and prioritisation decisions.
 - **Red flags by lift:** how much more often laundering occurs when each red flag fires (log scale), with the guidance
