@@ -112,7 +112,10 @@ Every card has a Details link to the page that explains it.
   - Why: it is the practical form of the precision-recall curve. It answers "how much more do we catch if we
     staff more?" for both systems at once.
   - Details: Insights.
-- **Alert outcomes:** caught, missed, false positives and correctly not alerted, with the rules' counts.
+- **Alert outcomes:** detected, missed, false positives and cleared, over the three test days combined.
+  - Four identical cards in a 2×2 grid (laundering or legitimate, alerted or not), styled like the status cards:
+    the count, its share of the row, and the baseline rules' count. Blue edge = correct outcome, grey = error.
+    Counts over 100,000 are abbreviated (1.34M) so every card lines up.
   - Why: the confusion matrix in plain words. It is the trade-off behind the four headline numbers.
   - Details: Alerts.
 - **Key risk drivers:** the six features with the largest mean absolute SHAP value.

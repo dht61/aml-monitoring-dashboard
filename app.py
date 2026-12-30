@@ -46,13 +46,14 @@ st.markdown(
 <style>
 .block-container { padding-top: 2.2rem; }
 .fc-grid { display: grid; gap: 8px; }
-.fc-cm { grid-template-columns: auto 1fr 1fr; font-variant-numeric: tabular-nums; }
-.fc-cm .h { font-size: 0.8rem; color: #52514e; text-align: center; }
-.fc-cm .rh { font-size: 0.8rem; color: #52514e; align-self: center; padding-right: 4px; }
-.fc-cm .c { border-radius: 8px; padding: 12px 6px; text-align: center; min-height: 92px; display: flex; flex-direction: column; justify-content: center; }
-.fc-cm .v { font-size: 1.45rem; line-height: 1.2; }
-.fc-cm .l { font-size: 0.85rem; }
-.fc-cm .r { font-size: 0.78rem; color: #52514e; }
+.fc-cm { grid-template-columns: 78px 1fr 1fr; grid-template-rows: auto 1fr 1fr; font-variant-numeric: tabular-nums; }
+.fc-cm .h { font-size: 0.8rem; font-weight: 600; color: #52514e; padding-left: 16px; }
+.fc-cm .rh { font-size: 0.8rem; font-weight: 600; color: #52514e; align-self: center; text-align: right; padding-right: 4px; }
+.fc-cm .c { border: 1px solid #e3e2dc; border-left: 4px solid #a3a29c; border-radius: 6px; padding: 8px 12px; background: #fff; }
+.fc-cm .c.ok { border-left-color: #2a78d6; }
+.fc-cm .n { font-size: 0.85rem; font-weight: 600; }
+.fc-cm .v { font-size: 1.3rem; line-height: 1.25; }
+.fc-cm .l, .fc-cm .r { font-size: 0.78rem; color: #52514e; white-space: nowrap; }
 .fc-checks { grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); }
 .fc-chk { border-left: 4px solid; border-radius: 6px; padding: 8px 12px; }
 .fc-chk .n { font-size: 0.85rem; font-weight: 600; }
@@ -429,17 +430,20 @@ def details(target: str, key: str, label: str = "Details →") -> None:
 
 
 def outcomes_grid() -> None:
+    fa, fa_r = m_row.false_alarms, r_row.false_alarms
     cells = [
-        ("Detected", True, m_row.caught, m_row.recall, r_row.caught),
-        ("Missed", False, m_row.missed, m_row.missed / N_LAUND, r_row.missed),
-        ("False positive", False, m_row.false_alarms, m_row.false_alarms / N_NORMAL, r_row.false_alarms),
-        ("Cleared", True, N_NORMAL - m_row.false_alarms, (N_NORMAL - m_row.false_alarms) / N_NORMAL, N_NORMAL - r_row.false_alarms),
+        ("Detected", "ok", m_row.caught, m_row.recall, r_row.caught),
+        ("Missed", "err", m_row.missed, m_row.missed / N_LAUND, r_row.missed),
+        ("False positive", "err", fa, fa / N_NORMAL, fa_r),
+        ("Cleared", "ok", N_NORMAL - fa, (N_NORMAL - fa) / N_NORMAL, N_NORMAL - fa_r),
     ]
 
-    def cell(label, good, value, share, rules_value):
-        bg = f"background: rgba(42,120,214,{0.10 + 0.40 * share:.2f});" if good else "border: 1px dashed #a3a29c;"
-        return (f"<div class='c' style='{bg}'><div class='v'>{num(value)}</div>"
-                f"<div class='l'>{label} · {pct(share)}</div><div class='r'>baseline {num(rules_value)}</div></div>")
+    def fmt(v) -> str:
+        return num(v) if v < 100_000 else short(v)
+
+    def cell(label, cls, value, share, base) -> str:
+        return (f"<div class='c {cls}'><div class='n'>{label}</div><div class='v'>{fmt(value)}</div>"
+                f"<div class='l'>{pct(share)} of row</div><div class='r'>Baseline {fmt(base)}</div></div>")
 
     st.markdown(
         "<div class='fc-grid fc-cm'><div></div><div class='h'>Alerted</div><div class='h'>Not alerted</div>"
@@ -635,7 +639,8 @@ def overview() -> None:
     with panel(a, "Detection rate by budget", "Test days · model and baseline rules · dashed line = selected budget",
                ("Insights", "performance")):
         show(budget_chart("recall", budget, 320), "ov_recall")
-    with panel(b, "Alert outcomes", f"Test days · {budget:,} alerts per day · baseline rules in grey", ("Alerts", "alerts")):
+    with panel(b, "Alert outcomes", f"Test days combined · {budget:,} alerts per day · blue = correct outcome",
+               ("Alerts", "alerts")):
         outcomes_grid()
     a, b, c3 = st.columns(3)
     with panel(a, "Key risk drivers", "Mean absolute SHAP value over 20,000 test transfers", ("Documentation", "explain")):
