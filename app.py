@@ -370,9 +370,12 @@ with st.sidebar:
                               help="All figures on every tab update with this setting.")
     st.button("Reset", disabled=budget == DEFAULT_BUDGET,
               on_click=lambda: st.session_state.update(budget=DEFAULT_BUDGET))
-    st.caption("Alerts investigators can review per day: the model's score threshold is set to produce this volume on "
-               "the validation days, then applied unchanged to the test days (default "
-               f"{DEFAULT_BUDGET}, the best balance of precision and recall on validation).")
+    _m, _r = at_budget("model", budget), at_budget("rules", budget)
+    st.caption("Alerts investigators can review per day.\n"
+               "- A score cut-off is set on the validation days so that it yields this many alerts a day.\n"
+               "- The same cut-off is applied unchanged to the test days. At this budget the model raises "
+               f"{num(_m.test_alerts_per_day)} alerts a day and the rules {num(_r.test_alerts_per_day)}.\n"
+               f"- Default {DEFAULT_BUDGET}: the best balance of precision and recall on validation.")
     st.divider()
     st.markdown("**About**")
     st.caption("A transaction-monitoring model for anti-money laundering, built on synthetic bank transfers. Gradient "

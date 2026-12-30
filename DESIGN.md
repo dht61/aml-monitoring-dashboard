@@ -60,8 +60,9 @@ A model changes in two ways, and the versions are shown as one story that mixes 
   - The model's score threshold is the cut that gives this many alerts on the validation days. It is applied to
     the test days unchanged.
   - Every performance number follows the slider.
-  - A one-sentence note under the slider says what the budget is, how the threshold follows from it, and why the
-    default is 300 (the best balance of precision and recall on validation).
+  - A short note under the slider says what the budget is, that the cut-off is set on the validation days and
+    applied unchanged to the test days, the alerts a day the model and the rules actually raise there at the selected
+    budget, and why the default is 300 (the best balance of precision and recall on validation).
   - Why: alert capacity is the real constraint in a monitoring team. Accuracy only means something at a stated
     workload. It sits at the top so it is always in view.
 - **About (sidebar):** what the dashboard is, in one line, and why gradient boosting was chosen (simplicity of use).
