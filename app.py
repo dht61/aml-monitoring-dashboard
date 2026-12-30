@@ -483,15 +483,22 @@ CHECK_INFO = {
 }
 
 
+def lead(label: str, text: str) -> str:
+    """'Requirement: scores can ...': lower-cases the first letter unless it starts an acronym."""
+    return f"{label}: {text[0].lower() + text[1:] if text[:2] != text[:2].upper() else text}" if text else ""
+
+
 def status_items() -> list[dict]:
     """Failed validation tests, then monitoring checks outside their limits (a failed test is not repeated as a check)."""
     failed = [] if vtests is None else [
         dict(name=TEST_NAME.get(t.test, t.test), kind="Validation test", status="breach", word="Failed",
-             meaning=TEST_INFO.get(t.test, t.criterion), result=t.result) for t in vtests.itertuples() if t.status == "fail"]
+             meaning=lead("Requirement", TEST_INFO.get(t.test, t.criterion)), result=t.result)
+        for t in vtests.itertuples() if t.status == "fail"]
     same = {"Calibration gap": "Calibration"}
     tests_failed = {f["name"] for f in failed}
     checks = [dict(name=CHECK_NAME.get(c["check"], c["check"]), kind="Monitoring check", status=c["status"],
-                   word=STATUS_WORD[c["status"]], meaning=CHECK_INFO.get(c["check"], ""), result=f"{c['value']} · {c['detail']}")
+                   word=STATUS_WORD[c["status"]], meaning=lead("Monitors", CHECK_INFO.get(c["check"], "")),
+                   result=f"{c['value']} · {c['detail']}")
               for c in CHECKS if c["status"] != "ok" and same.get(c["check"]) not in tests_failed]
     return failed + checks
 
