@@ -22,8 +22,8 @@ Every page has the same layout: a row of four headline numbers, then a grid of c
     rules for each version, the live model against v1.0 never changed, the version log, and each version's detail
     and report.
   - Then explainability (SHAP importance and summary), how the model works, and the model card.
-  - Then the rules it is compared with: what each stands for, when it fires, the features and ledger fields it reads, how its setting
-    was picked, and how it did on test.
+  - Then the baseline rules: a minimal rule set illustrating how a current system might operate. Each rule's
+    description, condition, features, ledger fields, thresholds tested, and precision and volume on test.
 
 The sidebar sets the daily alert budget.
 

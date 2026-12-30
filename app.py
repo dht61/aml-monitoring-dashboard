@@ -671,24 +671,25 @@ def documentation() -> None:
     explain_charts()
     section("Model", "What the model is and how a transfer becomes an alert.")
     how_it_works()
-    section("Rules", "The bank's current system, which the model is compared with. Written by hand from laundering "
-                     "patterns, not trained: the labels only pick each rule's setting.")
+    section("Baseline rules", "A minimal rule set to illustrate how a current monitoring system might operate. It is the "
+                              "baseline the model is compared with. Thresholds are tuned on the training days; the rules "
+                              "play no part in training the model.")
     rules_table()
 
 
-# What each rule stands for and which model features / ledger fields it reads (see RULE_FAMILIES in the pipeline).
+# Each rule's description and the model features / ledger fields it reads (see RULE_FAMILIES in the pipeline).
 RULE_DOC = {
-    "Fan-out": ("One account pays many new accounts in a short time: money split up to move it on.",
+    "Fan-out": ("Funds dispersed from one account to many new counterparties in a short window.",
                 "s_new_payees_24h", "Sender, Receiver, Timestamp"),
-    "Fan-in": ("Many new accounts pay one account: money gathered from mules.",
+    "Fan-in": ("Funds aggregated into one account from many new counterparties in a short window.",
                "r_new_payers_24h", "Sender, Receiver, Timestamp"),
-    "Rapid pass-through": ("Money arrives and goes straight out to someone new: the account is only a stop on the way.",
+    "Rapid pass-through": ("Funds received and forwarded to a new counterparty shortly after.",
                            "s_secs_since_prev_in, first_pair", "Sender, Receiver, Timestamp"),
-    "Large new payee": ("A very large first payment to someone the sender has never paid.",
+    "Large new payee": ("Unusually large first payment to a new counterparty.",
                         "first_pair, log_amount_usd", "Sender, Receiver, Amount, Currency"),
-    "Dormant reactivation": ("An account quiet for days suddenly pays someone new: often a bought or borrowed account.",
+    "Dormant reactivation": ("Inactive account resumes activity with a payment to a new counterparty.",
                              "s_secs_since_prev_out, first_pair", "Sender, Receiver, Timestamp"),
-    "Large cross-currency": ("A very large payment that converts currency: value moved across borders.",
+    "Large cross-currency": ("High-value payment involving a currency conversion.",
                              "cross_currency, log_amount_usd", "Amount, Payment currency, Receiving currency"),
 }
 
@@ -707,21 +708,25 @@ def rules_table() -> None:
         tried = {r: ", ".join(f"{k:g}" for k in g.k) for r, g in tuning.groupby("rule", sort=False)}
     doc = [RULE_DOC.get(r, ("", "", "")) for r in rules.rule]
     with st.container(border=True):
-        card_head("Rules and the data they read",
-                  "Setting: the most precise on the training days that still fires on 1 in 10,000 transfers · "
-                  "# = the same fact's rank among the model's features · test: every rule on, no budget")
+        card_head("Rule definitions and performance",
+                  "Threshold: the most precise on the training days that flags at least 1 in 10,000 transfers · "
+                  "# = feature rank in the model · test figures with all rules active, no alert budget")
         view = pd.DataFrame({
-            "Rule": rules.rule, "Stands for": [d[0] for d in doc], "Fires when": rules.scenario,
-            "Reads (model features)": [reads(d[1]) for d in doc], "Ledger fields": [d[2] for d in doc],
-            "Settings tried": rules.rule.map(tried).fillna("—"),
-            "Hit rate, training": rules.train_precision.map(pct), "Fires / day, test": rules.test_hits_per_day.map(num),
-            "Caught, test": rules.test_caught.map(num), "Hit rate, test": rules.test_precision.map(pct),
+            "Rule": rules.rule, "Description": [d[0] for d in doc], "Condition": rules.scenario,
+            "Features": [reads(d[1]) for d in doc], "Fields": [d[2] for d in doc],
+            "Thresholds": rules.rule.map(tried).fillna("—"),
+            "Precision (train)": rules.train_precision.map(pct), "Volume": rules.test_hits_per_day.map(num),
+            "Detected": rules.test_caught.map(num), "Precision (test)": rules.test_precision.map(pct),
             "Status": rules.status,
         })
         tc = st.column_config.TextColumn
         st.dataframe(view, hide_index=True, column_config={
-            "Stands for": tc(width="large"), "Fires when": tc(width="large"), "Reads (model features)": tc(width="large"),
-            "Hit rate, training": tc(help="Share of the rule's alerts that were laundering"),
+            "Description": tc(width="large"), "Condition": tc(width="large"), "Features": tc(width="large"),
+            "Fields": tc(help="Ledger columns the features are built from"),
+            "Thresholds": tc(help="Candidate thresholds tested on the training days; the chosen one is in the condition"),
+            "Precision (train)": tc(help="Share of the rule's alerts that were laundering, training days"),
+            "Volume": tc(help="Alerts per day on the test days"),
+            "Detected": tc(help="Laundering transfers flagged on the test days"),
             "Status": tc(help="Keep at a 2%+ test hit rate, tune at 0.5-2%, else a candidate to retire (illustrative)")})
 
 
