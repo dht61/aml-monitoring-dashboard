@@ -21,7 +21,7 @@ height.
   fired (grounds for suspicion) and its SHAP score breakdown.
 - **Documentation**: the versions as one story.
   - Launch, then new data and model changes in the order they happened: a strip of version cards, the two decision
-    rules for each version, the live model against v1.0 never changed, the version log, and each version's detail
+    rules for each version, the live model against v1.0 left unchanged, the version log, and each version's detail
     and report.
   - Then explainability (SHAP importance and summary), how the model works, and the model card.
   - Then the baseline rules: a minimal rule set illustrating how a current system might operate. Each rule's
@@ -73,8 +73,8 @@ against the live model:
   - Retrain, v1.0.3 (trained 09-06 to 09-09): promoted. On the day 0.569 vs 0.564, drift 0.94 vs 1.54.
   - v1.3, logistic regression: 0.339. Not promoted.
 - Live at the end: v1.0.3, the launch recipe on newer days. None of the three model changes was promoted.
-- Did it pay off: on 09-09 and 09-10 the live model scored 0.507 and 0.564, against 0.451 and 0.506 for v1.0 never
-  changed. In the top 300 a day that is 221 vs 197 and 209 vs 190 laundering transfers caught.
+- Benefit of model updates: on 09-09 and 09-10 the live model scored 0.507 and 0.564, against 0.451 and 0.506 for
+  v1.0 left unchanged. In the top 300 a day that is 221 vs 197 and 209 vs 190 laundering transfers caught.
 - Every model rebuilds bit for bit: the same seed and data give the same model fingerprints on each run.
 
 v1.0 at 300 alerts a day, the budget picked on validation:

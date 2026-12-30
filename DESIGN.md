@@ -98,7 +98,7 @@ of the case is. No headline numbers: it introduces the other tabs rather than re
 The page someone opens first. It shows whether the model is better than the rules and whether anything is wrong.
 Every card has a Details link to the page that explains it.
 
-- **Alerts / day:** the average alerts a day on the test days, against the rules.
+- **Alerts per day:** the average alerts a day on the test days, against the baseline rules.
   - Why: it shows the model stays within the workload it was set for.
 - **Detection rate:** the share of laundering transfers that were alerted (recall), against the rules.
   - Why: missed laundering is the risk the bank carries.
@@ -108,17 +108,17 @@ Every card has a Details link to the page that explains it.
   about 0.001.
   - Why: it is the single score that versions are judged on.
   - Why not ROC-AUC: at 0.1% laundering, ROC-AUC looks excellent even for weak models. PR-AUC does not.
-- **Detection rate by budget (main chart):** the share of laundering caught at each budget, model vs rules.
+- **Detection rate by budget (main chart):** the share of laundering detected at each budget, model and baseline rules.
   - Why: it is the practical form of the precision-recall curve. It answers "how much more do we catch if we
     staff more?" for both systems at once.
   - Details: Insights.
 - **Alert outcomes:** caught, missed, false positives and correctly not alerted, with the rules' counts.
   - Why: the confusion matrix in plain words. It is the trade-off behind the four headline numbers.
   - Details: Alerts.
-- **Top drivers:** the six features with the largest average SHAP effect.
+- **Key risk drivers:** the six features with the largest mean absolute SHAP value.
   - Why: a first look at what the model relies on.
   - Details: Documentation, under Explainability.
-- **Versions:** every version in order, each scored on the new day it was judged on. Blue means promoted. The
+- **Version history:** every version in order, each scored on the day it was assessed. Blue means promoted. The
   subtitle names the live model.
   - Why: shows at a glance that the model is changed deliberately, one step at a time, and that a candidate is
     only promoted when it meets the criteria.
@@ -171,7 +171,7 @@ How well the model ranks, whether its scores can be trusted, and the evidence be
 
 What an investigator sees: which alerts to work, and why each one fired.
 
-- **Caught, missed, false positives, alert precision:** the outcomes at the current budget, against the rules.
+- **Detected, missed, false positives, alert precision:** the outcomes at the current budget, against the baseline rules.
   - Why: the same trade-off as the Overview, seen from the investigator's side.
 - **Alert queue:** a sample of test alerts with time, amount, score, number of red flags, top reason and true
   outcome. Selecting a row opens it.
@@ -191,25 +191,25 @@ What an investigator sees: which alerts to work, and why each one fired.
 
 Control first (the version story), then explanation, then the model itself and the rules it is compared with.
 
-- **Live version, steps after launch, PR-AUC on the last day, launch tests passed:** what is live now, how many
+- **Live version, candidates since launch, PR-AUC on the final test day, launch tests passed:** what is live now, how many
   candidates were assessed and how many promoted, whether the live model beats v1.0 left alone, and v1.0's launch result.
   - Why: the first questions in a model review.
-- **The story:** one card per version, in order. Each card shows the day, whether it was new data or a model
+- **Version timeline:** one card per version, in order. Each card shows the day, whether it was new data or a model
   change, what changed, PR-AUC against the model it had to beat, and the outcome.
   - Why: the whole history at a glance, read left to right.
-- **Rule 1, PR-AUC on the new day:** each candidate (blue if promoted, grey if not) against a dash for the live
+- **Criterion 1, PR-AUC on the day:** each candidate (blue if promoted, grey if not) against a dash for the live
   model. Circles are retrains, diamonds are model changes. Shading groups each day.
   - The rule applies to model changes only. Retrains always go live; for them the dash is the model they replace,
     shown for reference.
     - Each model change has its own allowance. The 72-hour windows and logistic regression may fall by up to 0.01,
       because they buy stability or simplicity. The parameter search must gain 0.005.
   - Why: the rule is fixed in advance, and each candidate is judged on a day it never saw.
-- **Rule 2, feature drift:** the largest feature PSI, the day against the model's own training days. A model change
+- **Criterion 2, feature drift:** the largest feature PSI, the day against the model's own training days. A model change
   must not drift more than the live model (or must stay under the 0.25 breach line). For retrains it is recorded.
   - Why: a more accurate model that drifts more would break sooner.
-- **Did it pay off?:** each test day, the model live that morning against v1.0 never changed. The hover shows
+- **Benefit of model updates:** each test day, the model live that morning against v1.0 left unchanged. The hover shows
   laundering caught in the day's top 300.
-  - Why: the outcome of the whole process. Without the never-changed line there is nothing to compare against.
+  - Why: the outcome of the whole process. Without the unchanged model there is nothing to compare against.
 - **Version log:** every version with its day, kind, change, training days, the model it was judged against, both
   rules' numbers and the decision.
   - Why: the audit trail in one place.
@@ -234,7 +234,7 @@ Control first (the version story), then explanation, then the model itself and t
   environment, and the fingerprints of the data, model and code.
   - Why: the standard one-page record, and what makes every number reproducible.
 - **Baseline rules:** a minimal rule set to illustrate how a current monitoring system might operate. It is the
-  baseline behind every "vs rules" number. One table, "Rule definitions and performance", with a row per rule:
+  baseline behind every "vs baseline" number. One table, "Rule definitions and performance", with a row per rule:
   - Description (the behaviour it targets), condition, features (each with its rank in the model) and the ledger
     fields they are built from.
   - Thresholds: the candidates tested on the training days. The chosen one is the most precise that flags at least
@@ -271,3 +271,9 @@ Control first (the version story), then explanation, then the model itself and t
   more recent data helps, not whether more data does.
 - **Separate views for refreshes and model changes:** they were shown apart at first. One timeline tells the story
   better: each step follows from the one before.
+
+## Wording
+
+Labels, captions and tooltips use report language: single-word or standard headings ("Detected", "Criterion 1",
+"Comparison model", "Benefit of model updates"), "baseline" for the rules, "per day" rather than "/day", and status
+words (Within limits, Warning, Breach) rather than codes. Plain explanations belong in this file, not on the page.

@@ -25,7 +25,7 @@ def test_app_runs_and_reacts():
     at.run()
     ok(at)
     labels = [m.label for m in at.metric]
-    assert labels == ["Alerts / day", "Detection rate", "False positive rate", "PR-AUC"], labels
+    assert labels == ["Alerts per day", "Detection rate", "False positive rate", "PR-AUC"], labels
     first = {m.label: m.value for m in at.metric}
     print("default:", first)
 
@@ -33,7 +33,7 @@ def test_app_runs_and_reacts():
     ok(at)
     second = {m.label: m.value for m in at.metric}
     print("budget 100:", second)
-    assert second["Alerts / day"] != first["Alerts / day"]
+    assert second["Alerts per day"] != first["Alerts per day"]
     for b in (5, 3000):
         at.select_slider(key="budget").set_value(b).run()
         ok(at)
@@ -51,7 +51,7 @@ def test_app_runs_and_reacts():
             at.selectbox(key="alert").set_value("A-002").run()
             ok(at)
         if target == "Documentation":
-            assert "Steps after launch" in [m.label for m in at.metric]
+            assert "Candidates since launch" in [m.label for m in at.metric]
         if target == "Documentation" and "step" in keys:
             for v in at.selectbox(key="step").options:   # every version's detail renders
                 at.selectbox(key="step").set_value(v).run()

@@ -112,20 +112,20 @@ days_ = load_opt("days")            # each day of data: role in the split, trans
 
 FEATURE_NAMES = {
     "fmt": "Payment type", "s_pagerank": "Sender PageRank", "r_pagerank": "Receiver PageRank",
-    "s_secs_since_prev_out": "Sender idle time", "s_secs_since_prev_in": "Sender time since inflow",
-    "r_secs_since_prev_in": "Receiver time since inflow", "log_amount_usd": "Amount", "first_pair": "New payee",
-    "s_out_sofar": "Sender txns to date", "s_in_sofar": "Sender inflows to date", "r_out_sofar": "Receiver outflows to date",
-    "r_in_sofar": "Receiver inflows to date", "r_distinct_payers": "Receiver unique payers",
-    "s_distinct_payees": "Sender unique payees", "s_pass_ratio": "Sender pass-through", "r_pass_ratio": "Receiver pass-through",
-    "s_out_24h": "Sender txns 24h", "s_out_1h": "Sender txns 1h", "s_in_24h": "Sender inflows 24h",
+    "s_secs_since_prev_out": "Sender idle time", "s_secs_since_prev_in": "Time since sender's last inflow",
+    "r_secs_since_prev_in": "Time since receiver's last inflow", "log_amount_usd": "Amount", "first_pair": "New payee",
+    "s_out_sofar": "Sender payments to date", "s_in_sofar": "Sender inflows to date", "r_out_sofar": "Receiver outflows to date",
+    "r_in_sofar": "Receiver inflows to date", "r_distinct_payers": "Receiver distinct payers",
+    "s_distinct_payees": "Sender distinct payees", "s_pass_ratio": "Sender pass-through ratio", "r_pass_ratio": "Receiver pass-through ratio",
+    "s_out_24h": "Sender payments, 24h", "s_out_1h": "Sender payments, 1h", "s_in_24h": "Sender inflows 24h",
     "s_sum_out_24h_log": "Sender value out 24h", "r_sum_in_24h_log": "Receiver value in 24h",
     "r_in_24h": "Receiver inflows 24h", "r_in_1h": "Receiver inflows 1h", "r_out_24h": "Receiver outflows 24h",
     "s_new_payees_24h": "Sender new payees 24h", "r_new_payers_24h": "Receiver new payers 24h",
-    "s_out_72h": "Sender txns 72h", "s_in_72h": "Sender inflows 72h", "r_in_72h": "Receiver inflows 72h",
+    "s_out_72h": "Sender payments, 72h", "s_in_72h": "Sender inflows 72h", "r_in_72h": "Receiver inflows 72h",
     "r_out_72h": "Receiver outflows 72h", "s_new_payees_72h": "Sender new payees 72h", "r_new_payers_72h": "Receiver new payers 72h",
-    "s_amt_vs_usual": "Amount vs sender norm", "cur_paid": "Payment currency", "cur_recv": "Receiving currency",
+    "s_amt_vs_usual": "Amount vs sender's usual", "cur_paid": "Payment currency", "cur_recv": "Receiving currency",
     "cross_currency": "Cross-currency", "same_bank": "Same bank", "self_transfer": "Self-transfer",
-    "dow": "Day of week", "hour": "Hour",
+    "dow": "Day of week", "hour": "Hour of day",
 }
 for _df in (sg, sp, sl, fdrift):
     _df["label"] = _df.feature.map(FEATURE_NAMES).fillna(_df.label)
@@ -138,9 +138,12 @@ def typology_name(t: str) -> str:
 
 
 queue["typology"] = queue.typology.map(typology_name)
+if vtests is not None:
+    vtests["result"] = (vtests.result.str.replace("lowest Not in a named pattern", "laundering outside named patterns:", regex=False)
+                        .str.replace("worst gap", "largest gap", regex=False))
 RULE_RENAME = {"Dormant then active": "Dormant reactivation", "Large first payment": "Large new payee"}
 rules["rule"] = rules.rule.replace(RULE_RENAME)
-DQ_NAMES = {"Exact duplicate rows": "duplicates", "Days after 2022-09-10 removed": "tail days dropped"}
+DQ_NAMES = {"Exact duplicate rows": "duplicate rows", "Days after 2022-09-10 removed": "trailing days removed"}
 
 BUDGETS = sorted(int(b) for b in op.budget_per_day.unique())
 DEFAULT_BUDGET = int(kpis.default_budget_per_day)
@@ -245,34 +248,34 @@ def fp_rate(row: pd.Series):
 
 def scorecard() -> list[dict]:
     out = []
-    drop_note = f"warn −{LIMITS['drop'][0]:.0%} · breach −{LIMITS['drop'][1]:.0%}"
-    out.append(dict(check="PR-AUC", value=f"{kpis.model_pr_auc:.3f}", ref=f"val {kpis.valid_pr_auc:.3f}",
+    drop_note = f"Warning at −{LIMITS['drop'][0]:.0%}, breach at −{LIMITS['drop'][1]:.0%} against validation"
+    out.append(dict(check="PR-AUC", value=f"{kpis.model_pr_auc:.3f}", ref=f"validation {kpis.valid_pr_auc:.3f}",
                     status=grade(1 - kpis.model_pr_auc / kpis.valid_pr_auc, LIMITS["drop"]), note=drop_note))
     m = at_budget("model", DEFAULT_BUDGET)
-    out.append(dict(check="Detection rate", value=pct(m.recall), ref=f"val {pct(m.valid_recall)}",
+    out.append(dict(check="Detection rate", value=pct(m.recall), ref=f"validation {pct(m.valid_recall)}",
                     status=grade(1 - m.recall / m.valid_recall, LIMITS["drop"]), note=drop_note))
     test = daily[daily.period.str.startswith("Test")]
     busy = test.loc[test.model_alerts.idxmax()]
     out.append(dict(check="Peak alert volume", value=num(busy.model_alerts), ref=f"budget {DEFAULT_BUDGET}",
                     status=grade(busy.model_alerts / DEFAULT_BUDGET - 1, LIMITS["volume"]),
-                    note=f"{day(busy.date)} · warn +{LIMITS['volume'][0]:.0%} · breach +{LIMITS['volume'][1]:.0%}"))
+                    note=f"{day(busy.date)} · warning at +{LIMITS['volume'][0]:.0%}, breach at +{LIMITS['volume'][1]:.0%}"))
     sp_ = test.loc[test.score_psi.idxmax()]
     out.append(dict(check="Score PSI", value=f"{sp_.score_psi:.2f}", ref="",
                     status=grade(sp_.score_psi, LIMITS["psi"]),
-                    note=f"{day(sp_.date)} · warn {LIMITS['psi'][0]:.2f} · breach {LIMITS['psi'][1]:.2f}"))
+                    note=f"{day(sp_.date)} · warning at {LIMITS['psi'][0]:.2f}, breach at {LIMITS['psi'][1]:.2f}"))
     fd = fdrift.loc[fdrift.psi.idxmax()]
     out.append(dict(check="Feature PSI", value=f"{fd.psi:.2f}", ref="", status=grade(fd.psi, LIMITS["psi"]),
                     note=f"{fd.label} · {day(fd.date)}"))
     bands = calib[calib.n >= 100].assign(gap=lambda d: (d.mean_predicted - d.observed_rate).abs())
     cb = bands.loc[bands.gap.idxmax()]
     out.append(dict(check="Calibration gap", value=f"{cb.gap * 100:.1f} pts", ref="", status=grade(cb.gap, LIMITS["calibration"]),
-                    note=f"Band {cb.bin} · warn {LIMITS['calibration'][0] * 100:.0f} · breach {LIMITS['calibration'][1] * 100:.0f} pts"))
+                    note=f"Score band {cb.bin} · warning at {LIMITS['calibration'][0] * 100:.0f} pts, breach at {LIMITS['calibration'][1] * 100:.0f} pts"))
     warns = dq[dq.status == "warn"]
     names = [DQ_NAMES.get(str(c).split(" (")[0], str(c).split(" (")[0]) for c in warns.check]
     out.append(dict(check="Data quality", value=str(len(warns)), ref="warnings", status=grade(len(warns), LIMITS["data_checks"]),
-                    note=", ".join(names).capitalize()))
+                    note="; ".join(names).capitalize()))
     dead = rules[~(rules.test_caught > 0)]
-    out.append(dict(check="Unproductive rules", value=str(len(dead)), ref=f"of {len(rules)}", status=grade(len(dead), LIMITS["dead_rules"]),
+    out.append(dict(check="Unproductive baseline rules", value=str(len(dead)), ref=f"of {len(rules)}", status=grade(len(dead), LIMITS["dead_rules"]),
                     note=", ".join(dead.rule)))
     return out
 
@@ -310,6 +313,9 @@ def card_head(title: str, sub: str | None = None) -> None:
         st.caption(sub)
 
 
+STATUS_WORD = {"ok": "Within limits", "warn": "Warning", "breach": "Breach"}
+
+
 def pending() -> None:
     st.info("Appears after the next pipeline run.", icon="⏳")
 
@@ -326,19 +332,19 @@ def check_cards(items: list[dict], with_ref: bool = True) -> str:
 
 def budget_chart(metric: str, budget: int, height: int) -> go.Figure:
     fig = go.Figure()
-    for m, name, color in (("model", "Model", MODEL), ("rules", "Rules", RULES)):
+    for m, name, color in (("model", "Model", MODEL), ("rules", "Baseline rules", RULES)):
         s = op[op.method == m].sort_values("budget_per_day")
         fig.add_scatter(
             x=s.budget_per_day, y=s[metric], name=name, mode="lines+markers",
             line=dict(color=color, width=2.5), marker=dict(color=color, size=6),
             customdata=np.stack([s.caught, s.false_alarms], axis=-1),
-            hovertemplate=f"{name}: %{{y:.1%}} · %{{customdata[0]:,}} caught, %{{customdata[1]:,}} false positives<extra></extra>",
+            hovertemplate=f"{name}: %{{y:.1%}} · %{{customdata[0]:,}} detected, %{{customdata[1]:,}} false positives<extra></extra>",
         )
         cur = s[s.budget_per_day == budget]
         fig.add_scatter(x=cur.budget_per_day, y=cur[metric], mode="markers", showlegend=False, hoverinfo="skip",
                         marker=dict(color=color, size=12, line=dict(color="white", width=2)))
     fig.add_vline(x=budget, line=dict(color=INK_2, dash="dash", width=1))
-    fig.update_xaxes(type="log", tickvals=[5, 10, 30, 100, 300, 1000, 3000], title="Alerts / day (log)")
+    fig.update_xaxes(type="log", tickvals=[5, 10, 30, 100, 300, 1000, 3000], title="Alerts per day (log scale)")
     fig.update_yaxes(range=[0, 1.02], tickformat=".0%")
     return style(fig, height, hover="x unified")
 
@@ -354,7 +360,7 @@ def shap_bars(n: int, height: int) -> go.Figure:
         t = s_[s_.group == g]
         fig.add_bar(x=t.mean_abs_shap, y=t.label, orientation="h", name=f"{g} {share.get(g, 0):.0%}", marker_color=c,
                     text=[f"{v:.2f}" for v in t.mean_abs_shap], textposition="outside", cliponaxis=False,
-                    hovertemplate=f"%{{y}}<br>{g} feature<br>mean |SHAP| %{{x:.3f}} log-odds<extra></extra>")
+                    hovertemplate=f"%{{y}}<br>{g} feature<br>mean absolute SHAP %{{x:.3f}} (log-odds)<extra></extra>")
     fig.update_yaxes(categoryorder="array", categoryarray=list(s_.label)[::-1], showgrid=False)
     fig.update_xaxes(showticklabels=False, range=[0, s_.mean_abs_shap.max() * 1.18])
     fig.update_layout(barmode="overlay")
@@ -424,7 +430,7 @@ def details(target: str, key: str, label: str = "Details →") -> None:
 
 def outcomes_grid() -> None:
     cells = [
-        ("Caught", True, m_row.caught, m_row.recall, r_row.caught),
+        ("Detected", True, m_row.caught, m_row.recall, r_row.caught),
         ("Missed", False, m_row.missed, m_row.missed / N_LAUND, r_row.missed),
         ("False positive", False, m_row.false_alarms, m_row.false_alarms / N_NORMAL, r_row.false_alarms),
         ("Cleared", True, N_NORMAL - m_row.false_alarms, (N_NORMAL - m_row.false_alarms) / N_NORMAL, N_NORMAL - r_row.false_alarms),
@@ -433,12 +439,12 @@ def outcomes_grid() -> None:
     def cell(label, good, value, share, rules_value):
         bg = f"background: rgba(42,120,214,{0.10 + 0.40 * share:.2f});" if good else "border: 1px dashed #a3a29c;"
         return (f"<div class='c' style='{bg}'><div class='v'>{num(value)}</div>"
-                f"<div class='l'>{label} · {pct(share)}</div><div class='r'>rules {num(rules_value)}</div></div>")
+                f"<div class='l'>{label} · {pct(share)}</div><div class='r'>baseline {num(rules_value)}</div></div>")
 
     st.markdown(
         "<div class='fc-grid fc-cm'><div></div><div class='h'>Alerted</div><div class='h'>Not alerted</div>"
         f"<div class='rh'>Laundering</div>{cell(*cells[0])}{cell(*cells[1])}"
-        f"<div class='rh'>Normal</div>{cell(*cells[2])}{cell(*cells[3])}</div>",
+        f"<div class='rh'>Legitimate</div>{cell(*cells[2])}{cell(*cells[3])}</div>",
         unsafe_allow_html=True,
     )
 
@@ -463,9 +469,9 @@ def progression_chart(metric: str, height: int, labels: bool = True) -> go.Figur
             fig.add_vrect(x0=x0, x1=x1, fillcolor="rgba(0,0,0,0.035)", line_width=0, layer="below")
         fig.add_annotation(x=(x0 + x1) / 2, y=1.0, yref="paper", yanchor="bottom", showarrow=False,
                            text=day(dte, False), font=dict(size=11, color=INK_2))
-    fig.add_scatter(x=x, y=st_[live_col], name="Model it had to beat", mode="markers",
+    fig.add_scatter(x=x, y=st_[live_col], name="Comparison model", mode="markers",
                     marker=dict(symbol="line-ew", size=16, line=dict(width=3, color=INK_2)),
-                    hovertemplate="live model: %{y:.3f}<extra></extra>")
+                    hovertemplate="Comparison model: %{y:.3f}<extra></extra>")
     ok = st_.decision == "Adopted"
     fig.add_scatter(
         x=x, y=st_[metric], name="Candidate", mode="markers+text" if labels else "markers",
@@ -497,7 +503,7 @@ def threshold_chart(height: int) -> go.Figure:
     fig.add_scatter(x=best.budget_per_day, y=f1[best.index], mode="markers", showlegend=False, hoverinfo="skip",
                     marker=dict(size=13, color="#0b0b0b", line=dict(color="white", width=2)))
     fig.add_vline(x=DEFAULT_BUDGET, line=dict(color=INK_2, dash="dash", width=1))
-    fig.update_xaxes(type="log", tickvals=[5, 10, 30, 100, 300, 1000, 3000], title="Alerts / day (log)")
+    fig.update_xaxes(type="log", tickvals=[5, 10, 30, 100, 300, 1000, 3000], title="Alerts per day (log scale)")
     fig.update_yaxes(range=[0, 1.02], tickformat=".0%")
     return style(fig, height, hover="x unified")
 
@@ -613,32 +619,35 @@ def introduction() -> None:
 def overview() -> None:
     fm, fr = fp_rate(m_row), fp_rate(r_row)
     kpi_row([
-        dict(label="Alerts / day", value=num(m_row.test_alerts_per_day), color="inverse",
-             delta=f"{m_row.test_alerts_per_day - r_row.test_alerts_per_day:+,.0f} vs rules",
-             help=f"Test-period average. Rules: {num(r_row.test_alerts_per_day)}."),
-        dict(label="Detection rate", value=pct(m_row.recall), delta=f"{(m_row.recall - r_row.recall) * 100:+.0f} pts vs rules",
-             help=f"Share of laundering transfers alerted. Rules: {pct(r_row.recall)}."),
+        dict(label="Alerts per day", value=num(m_row.test_alerts_per_day), color="inverse",
+             delta=f"{m_row.test_alerts_per_day - r_row.test_alerts_per_day:+,.0f} vs baseline",
+             help=f"Average over the test days. Baseline rules: {num(r_row.test_alerts_per_day)}."),
+        dict(label="Detection rate", value=pct(m_row.recall), delta=f"{(m_row.recall - r_row.recall) * 100:+.0f} pts vs baseline",
+             help=f"Share of laundering transfers that were alerted. Baseline rules: {pct(r_row.recall)}."),
         dict(label="False positive rate", value=pct(fm), color="inverse",
-             delta=f"{(fm - fr) * 100:+.0f} pts vs rules" if not (pd.isna(fm) or pd.isna(fr)) else None,
-             help=f"Share of alerts that are not laundering. Rules: {pct(fr)}."),
-        dict(label="PR-AUC", value=f"{kpis.model_pr_auc:.2f}", delta=f"{kpis.model_pr_auc / kpis.rules_pr_auc:.0f}× rules",
-             help=f"Ranking quality over all budgets. Rules {kpis.rules_pr_auc:.3f}, random {kpis.baseline_pr_auc:.4f}."),
+             delta=f"{(fm - fr) * 100:+.0f} pts vs baseline" if not (pd.isna(fm) or pd.isna(fr)) else None,
+             help=f"Share of alerts that are not laundering. Baseline rules: {pct(fr)}."),
+        dict(label="PR-AUC", value=f"{kpis.model_pr_auc:.2f}", delta=f"{kpis.model_pr_auc / kpis.rules_pr_auc:.0f}× baseline",
+             help=f"Area under the precision-recall curve: ranking quality across all alert budgets (1 = perfect). "
+                  f"Baseline rules {kpis.rules_pr_auc:.3f}; random ranking {kpis.baseline_pr_auc:.4f}."),
     ])
     a, b = st.columns([2, 1])
-    with panel(a, "Detection rate by budget", "Test · model vs rules · dashed = selected", ("Insights", "performance")):
+    with panel(a, "Detection rate by budget", "Test days · model and baseline rules · dashed line = selected budget",
+               ("Insights", "performance")):
         show(budget_chart("recall", budget, 320), "ov_recall")
-    with panel(b, "Alert outcomes", f"Test · {budget}/day · rules in grey", ("Alerts", "alerts")):
+    with panel(b, "Alert outcomes", f"Test days · {budget:,} alerts per day · baseline rules in grey", ("Alerts", "alerts")):
         outcomes_grid()
     a, b, c3 = st.columns(3)
-    with panel(a, "Top drivers", "Mean |SHAP|", ("Documentation", "explain")):
+    with panel(a, "Key risk drivers", "Mean absolute SHAP value over 20,000 test transfers", ("Documentation", "explain")):
         show(shap_bars(6, 250), "ov_shap")
-    with panel(b, "Versions", f"PR-AUC on each new day · blue = promoted · live {LIVE_VERSION}", ("Documentation", "versions")):
+    with panel(b, "Version history", f"PR-AUC on the day each version was assessed · blue = promoted · live: {LIVE_VERSION}",
+               ("Documentation", "versions")):
         if steps is None:
             pending()
         else:
             show(progression_chart("pr_auc", 250, labels=False), "ov_versions")
-    with panel(c3, "Status", (f"Tests {N_PASS}/{len(vtests)} passed · " if vtests is not None else "") +
-               f"{N_BREACH} breach, {N_WARN} warning", ("Insights", "status")):
+    with panel(c3, "Status", (f"{N_PASS} of {len(vtests)} validation tests passed · " if vtests is not None else "") +
+               f"{N_BREACH} breach, {N_WARN} warnings", ("Insights", "status")):
         flagged = [c_ for c_ in status_items() if c_["status"] != "ok"]
         if not flagged:
             st.success("All checks within limits.")
@@ -650,28 +659,29 @@ def insights() -> None:
     peak, cal, fpsi = CHECK["Peak alert volume"], CHECK["Calibration gap"], CHECK["Feature PSI"]
     kpi_row([
         dict(label="Test PR-AUC", value=f"{kpis.model_pr_auc:.3f}", delta=f"{kpis.model_pr_auc - kpis.valid_pr_auc:+.3f} vs validation",
-             help="Out-of-time check: the test days were never used to choose anything."),
-        dict(label="Calibration gap", value=cal["value"], delta=cal["status"], color="off",
-             help="Worst gap between predicted and observed laundering rate, in score bands with 100+ transfers."),
-        dict(label="Max feature PSI", value=fpsi["value"], delta=fpsi["status"], color="off",
-             help="Largest shift of a feature on a test day vs validation. Under 0.1 stable, over 0.25 breach."),
-        dict(label="Peak alerts / day", value=peak["value"], delta=f"budget {DEFAULT_BUDGET}", color="off",
-             help="Busiest test day against the daily budget."),
+             help="Out-of-time result: the test days were not used for any modelling or threshold decision."),
+        dict(label="Calibration gap", value=cal["value"], delta=STATUS_WORD[cal["status"]], color="off",
+             help="Largest gap between predicted and observed laundering rate in any score band with at least 100 transfers."),
+        dict(label="Max feature PSI", value=fpsi["value"], delta=STATUS_WORD[fpsi["status"]], color="off",
+             help="Largest population stability index (PSI) of any feature on a test day, against validation. Below 0.1 is "
+                  "stable; above 0.25 is a breach."),
+        dict(label="Peak alerts per day", value=peak["value"], delta=f"budget {DEFAULT_BUDGET}", color="off",
+             help="Busiest test day against the daily alert budget."),
     ])
     a, b = st.columns([2, 1])
-    with panel(a, "Detection rate by budget", "Test · model vs rules · dashed = selected"):
+    with panel(a, "Detection rate by budget", "Test days · model and baseline rules · dashed line = selected budget"):
         show(budget_chart("recall", budget, 320), "in_recall")
-    with panel(b, "Threshold decision", f"Validation · best F1 at {DEFAULT_BUDGET}/day, so that is the default"):
+    with panel(b, "Threshold decision", f"Validation days · F1 is highest at {DEFAULT_BUDGET} alerts per day, set as the default"):
         show(threshold_chart(320), "in_threshold")
     a, b = st.columns(2)
-    with panel(a, "Validation tests", f"{N_PASS}/{len(vtests)} passed · criteria illustrative" if vtests is not None else "Validation tests"):
+    with panel(a, "Validation tests", f"{N_PASS} of {len(vtests)} passed · criteria are illustrative" if vtests is not None else None):
         if vtests is None:
             pending()
         else:
             items = [dict(check=t.test, value=t.result, ref="", status="ok" if t.status == "pass" else "breach", note="")
                      for t in vtests.itertuples()]
             st.markdown(f"<div class='fc-grid fc-checks'>{check_cards(items, with_ref=False)}</div>", unsafe_allow_html=True)
-    with panel(b, "Monitoring checks", f"{N_BREACH} breach, {N_WARN} warning · limits illustrative"):
+    with panel(b, "Monitoring checks", f"{N_BREACH} breach, {N_WARN} warnings · limits are illustrative"):
         st.markdown(f"<div class='fc-grid fc-checks'>{check_cards(CHECKS)}</div>", unsafe_allow_html=True)
 
 
@@ -679,28 +689,29 @@ def insights() -> None:
 def alerts() -> None:
     fm, fr = fp_rate(m_row), fp_rate(r_row)
     kpi_row([
-        dict(label="Caught", value=num(m_row.caught), delta=f"{m_row.caught - r_row.caught:+,.0f} vs rules",
-             help=f"Laundering transfers alerted on the test days at {budget}/day. Rules: {num(r_row.caught)}."),
-        dict(label="Missed", value=num(m_row.missed), delta=f"{m_row.missed - r_row.missed:+,.0f} vs rules", color="inverse",
-             help=f"Laundering transfers not alerted. Rules: {num(r_row.missed)}."),
+        dict(label="Detected", value=num(m_row.caught), delta=f"{m_row.caught - r_row.caught:+,.0f} vs baseline",
+             help=f"Laundering transfers alerted over the test days at {budget:,} alerts per day. Baseline rules: {num(r_row.caught)}."),
+        dict(label="Missed", value=num(m_row.missed), delta=f"{m_row.missed - r_row.missed:+,.0f} vs baseline", color="inverse",
+             help=f"Laundering transfers not alerted. Baseline rules: {num(r_row.missed)}."),
         dict(label="False positives", value=num(m_row.false_alarms), color="inverse",
-             delta=f"{m_row.false_alarms - r_row.false_alarms:+,.0f} vs rules", help=f"Rules: {num(r_row.false_alarms)}."),
+             delta=f"{m_row.false_alarms - r_row.false_alarms:+,.0f} vs baseline",
+             help=f"Legitimate transfers alerted. Baseline rules: {num(r_row.false_alarms)}."),
         dict(label="Alert precision", value=pct(1 - fm) if not pd.isna(fm) else "—",
-             delta=f"{((1 - fm) - (1 - fr)) * 100:+.0f} pts vs rules" if not (pd.isna(fm) or pd.isna(fr)) else None,
+             delta=f"{((1 - fm) - (1 - fr)) * 100:+.0f} pts vs baseline" if not (pd.isna(fm) or pd.isna(fr)) else None,
              help="Share of alerts that are laundering."),
     ])
     q = queue.set_index("alert_id")
     ids = list(q.index)
     has_grounds = "grounds" in queue.columns
     a, b = st.columns([2, 1])
-    with panel(a, "Alert queue", f"Sample of {len(q)} test alerts · select a row"):
+    with panel(a, "Alert queue", f"Sample of {len(q)} test-day alerts · select a row to review"):
         view = pd.DataFrame({
             "Alert": ids,
             "Time": q.time.to_numpy(),
             "Amount": [f"${v:,.0f}" for v in q.amount_usd],
             "Score": q.score.to_numpy(),
-            "Flags": [len(g) for g in q.grounds] if has_grounds else [0] * len(q),
-            "Top reason": q.reason_1.to_numpy(),
+            "Red flags": [len(g) for g in q.grounds] if has_grounds else [0] * len(q),
+            "Primary driver": q.reason_1.to_numpy(),
             "Outcome": q.outcome.to_numpy(),
         })
         event = st.dataframe(
@@ -714,7 +725,7 @@ def alerts() -> None:
         if sel and st.session_state.get("_qsel") != sel[0]:
             st.session_state["_qsel"] = sel[0]
             st.session_state["alert"] = ids[sel[0]]
-    with panel(b, "Grounds for suspicion", "Red flags that fired, in plain words"):
+    with panel(b, "Grounds for suspicion", "Red flags raised for the selected alert"):
         alert = st.selectbox("Alert", ids, key="alert", label_visibility="collapsed",
                              format_func=lambda a_: f"{a_} · ${q.loc[a_, 'amount_usd']:,.0f} · score {q.loc[a_, 'score']:.2f}")
         qa = q.loc[alert]
@@ -729,13 +740,13 @@ def alerts() -> None:
             st.markdown(f"<ul class='fc-grounds'>{items}</ul>", unsafe_allow_html=True)
             cw = [typology_name(x) for x in qa["consistent_with"]]
             if cw:
-                st.markdown(f"**Consistent with** {', '.join(cw)}")
+                st.markdown(f"**Consistent with typologies:** {', '.join(cw)}")
         else:
             items = "".join(f"<li>{escape(str(qa[k])).replace('$', '&#36;')}</li>" for k in ("reason_1", "reason_2", "reason_3") if qa[k])
             st.markdown(f"<ul class='fc-grounds'>{items}</ul>", unsafe_allow_html=True)
         truth = qa["outcome"] + (f" · {qa['typology']}" if qa["typology"] and qa["typology"] != "—" else "")
-        st.caption(f"Ground truth (synthetic): {truth}")
-    with panel(st.container(), "Score breakdown", "SHAP contribution of each feature to the selected alert's score (log-odds)"):
+        st.caption(f"Label (synthetic data): {truth}")
+    with panel(st.container(), "Score breakdown", "Contribution of each feature to the selected alert's score (SHAP, log-odds)"):
         s = sl[sl.alert_id == alert].sort_values("rank")
         base, fin = float(s.base_value.iloc[0]), float(s.score_logit.iloc[0])
         names = [f"{lab}: {value_text(f_, v)}" if value_text(f_, v) else lab for f_, lab, v in zip(s.feature, s.label, s.value)]
@@ -749,7 +760,7 @@ def alerts() -> None:
             hovertemplate="%{y}<br>%{x:+.2f} log-odds<extra></extra>",
         ))
         fig.add_vline(x=base, line=dict(color=INK_2, dash="dash", width=1),
-                      annotation_text=f"base {base:.1f}", annotation_position="top", annotation_font_color=INK_2)
+                      annotation_text=f"base value {base:.1f}", annotation_position="top", annotation_font_color=INK_2)
         fig.update_yaxes(autorange="reversed", showgrid=False)
         fig.update_xaxes(title=None, gridcolor=GRID)
         show(style(fig, 330, legend=False), "rev_wf")
@@ -762,22 +773,23 @@ def documentation() -> None:
         n_ad = int((after.decision == "Adopted").sum())
         last = vdays.sort_values("date").iloc[-1] if vdays is not None else None
         kpi_row([
-            dict(label="Live version", value=LIVE_VERSION, help=f"{LIVE.kind}: {LIVE.change}"),
-            dict(label="Steps after launch", value=str(len(after)), delta=f"{n_ad} promoted, {len(after) - n_ad} not promoted", color="off",
-                 help=f"{int((after.kind == 'Data refresh').sum())} data refreshes and {int((after.kind == 'Model change').sum())} model changes."),
-            dict(label="PR-AUC, last day", value=f"{last.live_pr_auc:.3f}" if last is not None else "—",
-                 delta=f"{last.live_pr_auc - last.frozen_pr_auc:+.3f} vs v1.0 never changed" if last is not None else None,
-                 help="The last test day, scored by the model live that morning."),
+            dict(label="Live version", value=LIVE_VERSION, help=f"{KIND[LIVE.kind][1]}: {LIVE.change}"),
+            dict(label="Candidates since launch", value=str(len(after)), delta=f"{n_ad} promoted, {len(after) - n_ad} not promoted", color="off",
+                 help=f"{int((after.kind == 'Data refresh').sum())} scheduled retrains and {int((after.kind == 'Model change').sum())} model changes."),
+            dict(label="PR-AUC, final test day", value=f"{last.live_pr_auc:.3f}" if last is not None else "—",
+                 delta=f"{last.live_pr_auc - last.frozen_pr_auc:+.3f} vs v1.0 unchanged" if last is not None else None,
+                 help="Final test day, scored by the model live that morning."),
             dict(label="Launch tests passed", value=f"{int(ADOPTED.tests_passed)}/{int(ADOPTED.tests_total)}",
                  help="Full validation of v1.0 before launch."),
         ])
-    section("Versions", "Launch, then each new day: a scheduled retrain of the live recipe on the newest 4 days, which always goes "
-                        "live with what it changed recorded, then one change to the recipe on the same days, promoted only if it "
-                        "meets its criteria against the live model. The live model scores the next day.")
+    section("Version history", "After launch, each test day brings a scheduled retrain of the live model on the latest four days, "
+                               "promoted on schedule with its changes recorded, and one model change on the same days, promoted "
+                               "only if it meets its criteria against the live model. The live model scores the following day.")
     versions()
-    section("Explainability", "Exact SHAP values: each feature's push on the score, in log-odds. They add up to the score.")
+    section("Explainability", "SHAP values measure each feature's contribution to a transfer's score, in log-odds; for each "
+                              "transfer they sum exactly to the model's output.")
     explain_charts()
-    section("Model", "What the model is and how a transfer becomes an alert.")
+    section("Model", "How a transfer is scored and becomes an alert, and the model card.")
     how_it_works()
     section("Baseline rules", "A minimal rule set to illustrate how a current monitoring system might operate. It is the "
                               "baseline the model is compared with. Thresholds are tuned on the training days; the rules "
@@ -843,14 +855,14 @@ def how_it_works() -> None:
     trees = f" · {int(ADOPTED.trees)} trees" if ADOPTED is not None and pd.notna(ADOPTED.get("trees")) else ""
     model_type = CARD.get("Model type", "LightGBM")
     flow = [
-        ("Ledger", "sender, receiver, amount, time"),
-        ("Features", f"{n_feat}: transaction, velocity, graph"),
+        ("Ledger", "Sender, receiver, amount, time"),
+        ("Features", f"{n_feat} features: transaction, velocity, network"),
         ("Model", f"{model_type}{trees}"),
-        ("Score", "probability per txn"),
-        ("Threshold", f"{DEFAULT_BUDGET} alerts/day"),
-        ("Explain", "SHAP per alert"),
-        ("Monitor", f"{len(CHECKS)} checks"),
-        ("Document", f"{len(steps)} versions logged" if steps is not None else "version log"),
+        ("Score", "Laundering probability per transfer"),
+        ("Threshold", f"Set for {DEFAULT_BUDGET} alerts per day"),
+        ("Explain", "SHAP and red flags per alert"),
+        ("Monitor", f"{len(CHECKS)} monitoring checks"),
+        ("Document", f"{len(steps)} versions logged" if steps is not None else "Version log"),
     ]
     with st.container(border=True):
         html = "<div class='a'>→</div>".join(
@@ -865,9 +877,9 @@ def how_it_works() -> None:
 
 def explain_charts() -> None:
     a, b = st.columns(2)
-    with panel(a, "Feature importance", "Mean |SHAP| · 20K test txns · colour = feature group"):
+    with panel(a, "Feature importance", "Mean absolute SHAP value over 20,000 test transfers · colour = feature group"):
         show(shap_bars(12, 420), "exp_bars")
-    with panel(b, "SHAP summary", "Dot = txn · darker = higher value"):
+    with panel(b, "SHAP summary", "One dot per transfer · darker = higher feature value"):
         feats = list(dict.fromkeys(sp.feature))
         labels = {f_: sp.loc[sp.feature == f_, "label"].iloc[0] for f_ in feats}
         rng = np.random.default_rng(0)
@@ -896,14 +908,14 @@ def story_strip() -> None:
     for r in steps.itertuples():
         adopted = r.decision == "Adopted"
         colour = STATUS["ok"] if adopted else RULES
-        what = f"Retrained {period(r.trained_on)}" if r.kind == "Data refresh" else str(r.change).split(": ", 1)[-1]
+        what = f"Retrained on {period(r.trained_on)}" if r.kind == "Data refresh" else str(r.change).split(": ", 1)[-1]
         score = (f"validation {r.pr_auc:.3f}" if r.kind == "Launch" else f"{r.pr_auc:.3f} vs {r.live_pr_auc:.3f}")
         cards.append(
             f"<div class='s' style='border-left:4px solid {colour}'><div class='k'>{escape(day(r.date, False))} · "
             f"{escape(KIND[r.kind][1])}</div><div class='n'>{escape(r.version)}</div><div class='t'>{escape(what)}</div>"
             f"<div class='v'>{escape(score)}</div><div class='t' style='color:{colour}; font-weight:600'>{escape(r.outcome)}</div></div>")
     with st.container(border=True):
-        card_head("The story", "Each card is one version: when, what changed, PR-AUC against the model it had to beat, outcome")
+        card_head("Version timeline", "One card per version: date, change, PR-AUC against the comparison model, and outcome")
         st.markdown(f"<div class='fc-flow'>{'<div class=a>→</div>'.join(cards)}</div>", unsafe_allow_html=True)
 
 
@@ -913,13 +925,13 @@ def versions() -> None:
         return
     story_strip()
     a, b, c3 = st.columns(3)
-    with panel(a, "Rule 1: PR-AUC on the new day", "A model change must clear the dash, the live model, within its own allowance · "
-               "retrains always go live (dash = the model they replace) · ● retrain ◆ model change · blue = promoted"):
+    with panel(a, "Criterion 1: PR-AUC on the day", "Model changes must reach the comparison model (dash) within their allowance; "
+               "retrains are promoted on schedule · ● retrain ◆ model change · blue = promoted"):
         show(progression_chart("pr_auc", 280), "ver_auc")
-    with panel(b, "Rule 2: feature drift", "Largest feature PSI, the day vs the model's training days · a model change must not "
-               "end above the dash, or must stay under the breach line"):
+    with panel(b, "Criterion 2: feature drift", "Largest feature PSI on the day against the model's training days · a model change "
+               "must not exceed the comparison model (dash) unless it stays below the breach line"):
         show(progression_chart("psi", 280), "ver_psi")
-    with panel(c3, "Did it pay off?", "Each test day: the model live that morning vs v1.0 never changed"):
+    with panel(c3, "Benefit of model updates", "Each test day: the model live that morning against v1.0 left unchanged"):
         if vdays is None:
             pending()
         else:
@@ -927,29 +939,29 @@ def versions() -> None:
             x = [day(v) for v in d.date]
             top = int(d.budget.iloc[0])
             fig = go.Figure()
-            fig.add_bar(x=x, y=d.frozen_pr_auc, name="v1.0 never changed", marker_color=RULES,
+            fig.add_bar(x=x, y=d.frozen_pr_auc, name="v1.0 unchanged", marker_color=RULES,
                         customdata=np.stack([d.frozen_caught, d.laundering], axis=-1),
-                        hovertemplate=f"v1.0: %{{y:.3f}} · %{{customdata[0]}} of %{{customdata[1]}} caught in the top {top}<extra></extra>")
-            fig.add_bar(x=x, y=d.live_pr_auc, name="Live that morning", marker_color=MODEL,
+                        hovertemplate=f"v1.0: %{{y:.3f}} · %{{customdata[0]}} of %{{customdata[1]}} detected in the top {top}<extra></extra>")
+            fig.add_bar(x=x, y=d.live_pr_auc, name="Live model", marker_color=MODEL,
                         text=[f"{v:.2f}<br>{ver}" for v, ver in zip(d.live_pr_auc, d.live_version)], textposition="outside",
                         cliponaxis=False, customdata=np.stack([d.live_caught, d.laundering, d.live_version], axis=-1),
-                        hovertemplate=f"%{{customdata[2]}}: %{{y:.3f}} · %{{customdata[0]}} of %{{customdata[1]}} caught in the top {top}<extra></extra>")
+                        hovertemplate=f"%{{customdata[2]}}: %{{y:.3f}} · %{{customdata[0]}} of %{{customdata[1]}} detected in the top {top}<extra></extra>")
             fig.update_layout(barmode="group")
             fig.update_yaxes(range=[0, max(d.live_pr_auc.max(), d.frozen_pr_auc.max()) * 1.35])
             show(style(fig, 280, hover="x unified"), "ver_outcome")
     with st.container(border=True):
-        card_head("Version log", "Every version in order, with the data it was trained on and the model it had to beat")
+        card_head("Version log", "All versions in order, with training data and comparison model")
         view = pd.DataFrame({
-            "Day": [day(v) for v in steps.date], "Step": [KIND[k][1] for k in steps.kind], "Version": steps.version,
+            "Date": [day(v) for v in steps.date], "Type": [KIND[k][1] for k in steps.kind], "Version": steps.version,
             "Change": steps.change, "Trained on": [period(v) for v in steps.trained_on],
-            "Against": steps.compared_with.fillna("—"),
+            "Compared with": steps.compared_with.fillna("—"),
             "PR-AUC": [f"{p_:.3f}" + (f" vs {q_:.3f}" if pd.notna(q_) else " (validation)") for p_, q_ in zip(steps.pr_auc, steps.live_pr_auc)],
             "Max PSI": [f"{p_:.2f} vs {q_:.2f}" if pd.notna(p_) else "—" for p_, q_ in zip(steps.psi, steps.live_psi)],
             "Outcome": steps.outcome,
         })
         st.dataframe(view, hide_index=True, column_config={"Change": st.column_config.TextColumn(width="large")})
     with st.container(border=True):
-        card_head("Version detail", "Pick a version: what changed and why, the decision, and the evidence behind it")
+        card_head("Version detail", "Select a version to see what changed, the rationale, the outcome and the supporting evidence")
         by_v = steps.set_index("version")
         ver = st.selectbox("Version", list(steps.version)[::-1], key="step", label_visibility="collapsed",
                            format_func=lambda v_: f"{v_} · {KIND[by_v.loc[v_, 'kind']][1]} · {day(by_v.loc[v_, 'date'])} · {by_v.loc[v_, 'outcome']}")
@@ -960,13 +972,13 @@ def versions() -> None:
             st.markdown(
                 f"<div class='fc-chk' style='border-color:{colour}; margin-bottom:8px'>"
                 f"<div class='n'>{escape(ver)} · {escape(rr['kind'])} · <span style='color:{colour}'>{escape(rr['outcome'])}</span></div>"
-                f"<div class='note'><b>Change</b> {escape(rr['change'])}<br><b>Why</b> {escape(rr['reason'])}"
+                f"<div class='note'><b>Change</b> {escape(rr['change'])}<br><b>Rationale</b> {escape(rr['reason'])}"
                 f"<br><b>Trained on</b> {escape(period(rr['trained_on']))}"
                 f"<br><b>Outcome</b> {escape(rr['decision_note'])}</div></div>", unsafe_allow_html=True)
             pv = by_v.loc[rr["compared_with"]] if pd.notna(rr["compared_with"]) else None
             changes = []
             if pv is None:
-                changes.append(("Baseline", f"{rr['model']}, {len(rr['feature_list'] or [])} features"))
+                changes.append(("Initial version", f"{rr['model']}, {len(rr['feature_list'] or [])} features"))
             else:
                 if rr["trained_on"] != pv["trained_on"]:
                     changes.append(("Data", f"{period(pv['trained_on'])} → {period(rr['trained_on'])}"))
@@ -1005,7 +1017,7 @@ def versions() -> None:
                 d = pd.DataFrame(srch)
                 d["setting"] = [f"lr {a_:g} · {b_} leaves · min {c_}" for a_, b_, c_ in
                                 zip(d.learning_rate, d.max_leaf_nodes, d.min_samples_leaf)]
-                st.markdown("**Parameter search** (PR-AUC on the last training day)")
+                st.markdown("**Parameter search** (PR-AUC on the final training day)")
                 fig = go.Figure(go.Bar(
                     y=d.setting, x=d.valid_pr_auc, orientation="h",
                     marker_color=[MODEL if c_ else MODEL_PALE for c_ in d.chosen],
