@@ -160,19 +160,20 @@ a second copy of the metrics.
 
 - **Findings, High severity, Medium severity, Top risk driver:** how many findings there are by severity, and the
   current model's most important feature.
-- **Findings and actions:** generated, not written. Every row is a failed validation test or a monitoring check
-  outside its limits: severity, check, source, result, action and status. The limits and the decision policy are
-  written once, like rules; the policy is the traffic-light escalation used in model monitoring and validation:
-  - Rating to severity: a failed test or a breach is High; a warning is Medium.
-  - Severity to timing: High is "Now, escalated" (act now and escalate to the model owner and validation, with a
-    remediation plan before any further material change); Medium is "By next review" (act by the next periodic review
-    and monitor at every run).
-  - Check to action: drift is addressed by retraining, calibration by restricting scores to ranking, a coverage gap
-    by a compensating control, data quality at source, and so on. The action column joins the timing and the action.
-  - Status from evidence: a finding stays open until the data shows the action working (for drift, the retrained live
-    model drifting less than v1.0 left unchanged), then it reads "Action in place".
-  - Why: decisions follow a stated policy, so the same evidence always leads to the same action, and a reviewer can
-    check the policy instead of each decision.
+- **Findings and responses:** generated, not written. Every row is a failed validation test or a monitoring check
+  outside its limits: severity, check, source, result, urgency, response and status. The limits and the decision
+  policy are written once, like rules; the policy is the traffic-light escalation used in model monitoring and
+  validation:
+  - Rating to severity and urgency: a failed test or a breach is High and Immediate (act now and escalate to the model
+    owner and validation, with a remediation plan before any further material change); a warning is Medium and Next
+    review (act by the next periodic review and monitor at every run).
+  - Check to response: one template per check type, filled with the finding's own figures, for example "Maintain daily
+    retraining; review the definition and source of Receiver inflows to date, the most shifted input (PSI 2.97 on
+    Thu 8 Sep)" or "Retire or retune Fan-out, Large cross-currency in the baseline rule set".
+  - Status from evidence: a finding stays open until the data shows the response working (for drift, the retrained
+    live model drifting less than v1.0 left unchanged), then it reads "Action in place".
+  - Why: decisions follow a stated policy, so the same evidence always leads to the same response, each response
+    names what actually happened, and a reviewer can check the policy instead of each decision.
 - **Feature importance by version:** a heatmap of the live versions in order (v1.0, then each promoted retrain), with
   every feature as a row, in the current model's order. Shade = mean absolute SHAP on the day the version was
   assessed, label = rank, and ↑ or ↓ when a feature moved 10 or more places since the previous version.

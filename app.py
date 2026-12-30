@@ -5,6 +5,7 @@ into data/) and the validation reports (reports/*.md). Run with:  streamlit run 
 """
 from __future__ import annotations
 
+import collections
 import json
 from contextlib import contextmanager
 from html import escape
@@ -279,33 +280,38 @@ def scorecard() -> list[dict]:
     drop = f"Warning at a {LIMITS['drop'][0]:.0%} fall, breach at {LIMITS['drop'][1]:.0%}"
     psi_lim = f"Warning at {LIMITS['psi'][0]:.2f}, breach at {LIMITS['psi'][1]:.2f}"
     out.append(dict(check="PR-AUC", value=f"{kpis.model_pr_auc:.3f}", detail=f"Validation {kpis.valid_pr_auc:.3f}", limits=drop,
-                    status=grade(1 - kpis.model_pr_auc / kpis.valid_pr_auc, LIMITS["drop"])))
+                    status=grade(1 - kpis.model_pr_auc / kpis.valid_pr_auc, LIMITS["drop"]),
+                    facts=dict(value=f"{kpis.model_pr_auc:.3f}", ref=f"{kpis.valid_pr_auc:.3f}")))
     m = at_budget("model", DEFAULT_BUDGET)
     ml = op_launch[(op_launch.method == "model") & (op_launch.budget_per_day == DEFAULT_BUDGET)].iloc[0]
     out.append(dict(check="Detection rate", value=pct(m.recall), detail=f"Validation {pct(ml.valid_recall)}", limits=drop,
-                    status=grade(1 - m.recall / ml.valid_recall, LIMITS["drop"])))
+                    status=grade(1 - m.recall / ml.valid_recall, LIMITS["drop"]),
+                    facts=dict(value=pct(m.recall), ref=pct(ml.valid_recall))))
     test = daily[daily.period.str.startswith("Test")]
     busy = test.loc[test.model_alerts.idxmax()]
     out.append(dict(check="Peak alert volume", value=num(busy.model_alerts), detail=f"{day(busy.date)} · budget {DEFAULT_BUDGET}",
                     limits=f"Warning at +{LIMITS['volume'][0]:.0%}, breach at +{LIMITS['volume'][1]:.0%} over budget",
-                    status=grade(busy.model_alerts / DEFAULT_BUDGET - 1, LIMITS["volume"])))
+                    status=grade(busy.model_alerts / DEFAULT_BUDGET - 1, LIMITS["volume"]),
+                    facts=dict(value=num(busy.model_alerts), day=day(busy.date), budget=DEFAULT_BUDGET)))
     sp_ = test.loc[test.score_psi.idxmax()]
     out.append(dict(check="Score PSI", value=f"{sp_.score_psi:.2f}", detail=day(sp_.date), limits=psi_lim,
-                    status=grade(sp_.score_psi, LIMITS["psi"])))
+                    status=grade(sp_.score_psi, LIMITS["psi"]), facts=dict(value=f"{sp_.score_psi:.2f}", day=day(sp_.date))))
     fd = fdrift.loc[fdrift.psi.idxmax()]
     out.append(dict(check="Feature PSI", value=f"{fd.psi:.2f}", detail=f"{fd.label} · {day(fd.date)}", limits=psi_lim,
-                    status=grade(fd.psi, LIMITS["psi"])))
+                    status=grade(fd.psi, LIMITS["psi"]), facts=dict(value=f"{fd.psi:.2f}", feature=fd.label, day=day(fd.date))))
     bands = calib[calib.n >= 100].assign(gap=lambda d: (d.mean_predicted - d.observed_rate).abs())
     cb = bands.loc[bands.gap.idxmax()]
     out.append(dict(check="Calibration gap", value=f"{cb.gap * 100:.1f} pts",
                     detail=f"Score band {cb.bin}: {cb.mean_predicted:.0%} predicted, {cb.observed_rate:.0%} observed",
                     limits=f"Warning at {LIMITS['calibration'][0] * 100:.0f} pts, breach at {LIMITS['calibration'][1] * 100:.0f} pts",
-                    status=grade(cb.gap, LIMITS["calibration"])))
+                    status=grade(cb.gap, LIMITS["calibration"]),
+                    facts=dict(value=f"{cb.gap * 100:.1f} pts", band=cb.bin, predicted=f"{cb.mean_predicted:.0%}",
+                               observed=f"{cb.observed_rate:.0%}")))
     warns = dq[dq.status == "warn"]
     names = [DQ_NAMES.get(str(c).split(" (")[0], str(c).split(" (")[0]) for c in warns.check]
     out.append(dict(check="Data quality", value=f"{len(warns)} warnings", detail="; ".join(names).capitalize(),
                     limits=f"Warning at {LIMITS['data_checks'][0]}, breach at {LIMITS['data_checks'][1]}",
-                    status=grade(len(warns), LIMITS["data_checks"])))
+                    status=grade(len(warns), LIMITS["data_checks"]), facts=dict(names="; ".join(names))))
     if seg is not None:
         pf = seg[(seg.dimension == "Payment format") & (seg.laundering >= 20)]
         if len(pf):
@@ -315,7 +321,8 @@ def scorecard() -> list[dict]:
             out.append(dict(check="Payment-format coverage", value=pct(w.recall),
                             detail=f"Lowest: {w.segment}" + (f"; below {warn_:.0%}: {below}" if below else ""),
                             limits=f"Warning below {warn_:.0%}, breach below {breach_:.0%} (formats with 20+ laundering transfers)",
-                            status="breach" if w.recall < breach_ else "warn" if w.recall < warn_ else "ok"))
+                            status="breach" if w.recall < breach_ else "warn" if w.recall < warn_ else "ok",
+                            facts=dict(formats=below or w.segment, lowest=pct(w.recall))))
     if steps is not None and "importance" in steps.columns:
         prom = steps[(steps.kind != "Launch") & (steps.decision == "Adopted")]
         if len(prom) >= 2 and isinstance(prom.iloc[-1].importance, list) and isinstance(prom.iloc[-2].importance, list):
@@ -327,15 +334,19 @@ def scorecard() -> list[dict]:
                                 f": out {', '.join(FEATURE_NAMES.get(f, f) for f in gone)}; in {', '.join(FEATURE_NAMES.get(f, f) for f in new)}"
                                 if new else ""),
                             limits=f"Warning at {LIMITS['drivers'][0]} change, breach at {LIMITS['drivers'][1]}",
-                            status=grade(len(new), LIMITS["drivers"])))
+                            status=grade(len(new), LIMITS["drivers"]),
+                            facts=dict(out=", ".join(FEATURE_NAMES.get(f, f) for f in gone),
+                                       new=", ".join(FEATURE_NAMES.get(f, f) for f in new),
+                                       prev=prom.iloc[-2].version, cur=prom.iloc[-1].version)))
     dead = rules[~(rules.test_caught > 0)]
     out.append(dict(check="Unproductive baseline rules", value=f"{len(dead)} of {len(rules)}", detail=", ".join(dead.rule),
                     limits=f"Warning at {LIMITS['dead_rules'][0]}, breach at {LIMITS['dead_rules'][1]}",
-                    status=grade(len(dead), LIMITS["dead_rules"])))
+                    status=grade(len(dead), LIMITS["dead_rules"]), facts=dict(rules=", ".join(dead.rule))))
     return out
 
 
 CHECKS = scorecard()
+CHECK_BY_NAME = {c["check"]: c for c in CHECKS}
 N_BREACH = sum(c["status"] == "breach" for c in CHECKS)
 N_WARN = sum(c["status"] == "warn" for c in CHECKS)
 
@@ -528,29 +539,38 @@ CHECK_INFO = {
     "Top-driver stability": "Changes in the current model's five most important features since the previous version.",
 }
 
-# Decision policy: how a finding becomes an action. The rating sets the severity and the timing; the check sets what
-# is done. Written once, like the limits; every finding is generated from a check that is outside its limits.
+# Decision policy: how a finding becomes an action. The rating sets the severity and the urgency; the check sets the
+# response, a template written once per check type and filled with the facts of the finding. Every finding is
+# generated from a check that is outside its limits.
 RESPONSE = {
-    "breach": ("High", "Now, escalated",
-               "act now and escalate to the model owner and validation, with a remediation plan before any further "
-               "material change"),
-    "warn": ("Medium", "By next review", "act by the next periodic review and monitor at every run"),
+    "breach": ("High", "Immediate", "act now and escalate to the model owner and validation, with a remediation plan "
+                                    "before any further material change"),
+    "warn": ("Medium", "Next review", "act by the next periodic review and monitor at every run"),
 }
-PERF = "Revalidate; assess a retrain or a challenger"
-COVER = "Compensating control for the gap (targeted rules or manual review); develop features for it"
-MITIGANT = {
-    "Calibration": "Use scores for ranking only; add a calibration step before they are read as probabilities",
-    "Calibration gap": "Use scores for ranking only; add a calibration step before they are read as probabilities",
-    "Typology coverage": COVER, "Payment-format coverage": COVER,
-    "Feature PSI": "Scheduled retraining; review the definition of the drifting feature",
-    "Score PSI": "Scheduled retraining; review the cut-off",
-    "PR-AUC": PERF, "Detection rate": PERF, "Out-of-time performance": PERF, "Daily stability": PERF,
-    "Peak alert volume": "Review the cut-off against investigator capacity",
-    "Within capacity": "Review the cut-off against investigator capacity",
-    "Data quality": "Correct at source and re-run the affected checks",
-    "Unproductive baseline rules": "Retire or retune the rules (baseline system)",
-    "Top-driver stability": "Model owner reviews the change in risk drivers before the next release",
+CAL = ("Restrict scores to ranking and recalibrate before they are read as probabilities ({band} band: {predicted} "
+       "predicted, {observed} observed).")
+TEMPLATE = {
+    "Calibration": CAL, "Calibration gap": CAL,
+    "Typology coverage": "Introduce a compensating control (targeted rules or manual review) for laundering outside the "
+                         "named patterns, detected at {unnamed}; develop features for it.",
+    "Payment-format coverage": "Introduce a compensating control (targeted rules or manual review) for {formats}, detected "
+                               "at {lowest}; review the model's dependence on payment format.",
+    "Feature PSI": "Maintain daily retraining; review the definition and source of {feature}, the most shifted input "
+                   "(PSI {value} on {day}).",
+    "Score PSI": "Re-set the cut-off on recent data; the score distribution shifted on {day} (PSI {value}).",
+    "PR-AUC": "Revalidate the live model (PR-AUC {value} against {ref} at validation) and assess a retrain or challenger.",
+    "Detection rate": "Revalidate the live model (detection {value} against {ref} at validation) and review the cut-off.",
+    "Peak alert volume": "Review the cut-off against investigator capacity ({value} alerts on {day}, budget {budget}).",
+    "Data quality": "Resolve at source ({names}) and re-run the affected checks.",
+    "Unproductive baseline rules": "Retire or retune {rules} in the baseline rule set.",
+    "Top-driver stability": "Model owner to review the change in the top five drivers from {prev} to {cur} ({out} replaced "
+                            "by {new}) before the next release.",
 }
+
+
+def response_text(key: str, facts: dict) -> str:
+    t = TEMPLATE.get(key, "Revalidate before further use ({result}).")
+    return t.format_map(collections.defaultdict(str, facts))
 
 
 def mitigation_status(key: str) -> tuple[tuple[str, str], str]:
@@ -568,15 +588,27 @@ def lead(label: str, text: str) -> str:
     return f"{label}: {text[0].lower() + text[1:] if text[:2] != text[:2].upper() else text}" if text else ""
 
 
+def test_facts(t) -> dict:
+    facts = {"result": t.result}
+    if t.test == "Calibration" and "Calibration gap" in CHECK_BY_NAME:
+        facts.update(CHECK_BY_NAME["Calibration gap"].get("facts", {}))
+    if t.test == "Typology coverage" and typ is not None:
+        u = typ[typ.typology.isin(["Not in a named pattern", "UNATTRIBUTED"])]
+        facts["unnamed"] = pct(u.model_recall.iloc[0]) if len(u) else ""
+    return facts
+
+
 def status_items() -> list[dict]:
     """Failed validation tests, then monitoring checks outside their limits (a failed test is not repeated as a check)."""
     failed = [] if vtests is None else [
         dict(key=t.test, name=TEST_NAME.get(t.test, t.test), kind="Validation test", status="breach", word="Failed",
+             facts=test_facts(t),
              meaning=lead("Requirement", TEST_INFO.get(t.test, t.criterion)), result=t.result)
         for t in vtests.itertuples() if t.status == "fail"]
     same = {"Calibration gap": "Calibration"}
     tests_failed = {f["name"] for f in failed}
-    checks = [dict(key=c["check"], name=CHECK_NAME.get(c["check"], c["check"]), kind="Monitoring check", status=c["status"],
+    checks = [dict(key=c["check"], facts=c.get("facts", {}), name=CHECK_NAME.get(c["check"], c["check"]),
+                   kind="Monitoring check", status=c["status"],
                    word=STATUS_WORD[c["status"]], meaning=lead("Monitors", CHECK_INFO.get(c["check"], "")),
                    result=f"{c['value']} · {c['detail']}")
               for c in CHECKS if c["status"] != "ok" and same.get(c["check"]) not in tests_failed]
@@ -881,14 +913,14 @@ def typology_chart(height: int) -> go.Figure:
 
 
 def findings() -> list[list]:
-    """Every failed validation test and monitoring check outside its limits, with severity, action and status from the
-    decision policy. High first."""
+    """Every failed validation test and monitoring check outside its limits, with severity, urgency, response and status
+    from the decision policy. High first."""
     rows = []
     for it in status_items():
-        sev, timing, _ = RESPONSE.get(it["status"], RESPONSE["warn"])
+        sev, urgency, _ = RESPONSE.get(it["status"], RESPONSE["warn"])
         status, evidence = mitigation_status(it["key"])
-        rows.append([(it["status"], sev), it["name"], it["kind"], it["result"] + evidence,
-                     f"{timing}: {MITIGANT.get(it['key'], 'Revalidate before further use')}", status])
+        rows.append([(it["status"], sev), it["name"], it["kind"], it["result"] + evidence, urgency,
+                     response_text(it["key"], it.get("facts", {})), status])
     return sorted(rows, key=lambda r: r[0][0] != "breach")
 
 
@@ -899,21 +931,20 @@ def insights() -> None:
     top = (CURRENT, sg.sort_values("rank").iloc[0].label) if len(sg) else None
     kpi_row([
         dict(label="Findings", value=str(len(rows)), help="Failed validation tests and monitoring checks outside their limits."),
-        dict(label="High severity", value=str(n_high), help="Failed tests and breaches: act now and escalate."),
+        dict(label="High severity", value=str(n_high), help="Failed tests and breaches: immediate, escalated."),
         dict(label="Medium severity", value=str(len(rows) - n_high), help="Warnings: act by the next periodic review."),
         dict(label="Top risk driver", value=top[1] if top else "—", delta=f"current model {top[0]}" if top else None, color="off",
              help="The most important feature of the live model, by mean absolute SHAP."),
     ])
-    with panel(st.container(), "Findings and actions",
-               "Every failed validation test and monitoring check outside its limits · severity and action follow the "
-               "decision policy below"):
-        st.markdown(table_html(["Severity", "Check", "Source", "Result", "Action", "Status"], rows, bold=1,
-                               status=(0, 5), widths=[8, 14, 10, 25, 34, 9]), unsafe_allow_html=True)
-        st.caption(f"**Decision policy.** The severity sets the timing. High (a failed test or a breach), "
-                   f"\"{RESPONSE['breach'][1]}\": {RESPONSE['breach'][2]}. Medium (a warning), \"{RESPONSE['warn'][1]}\": "
-                   f"{RESPONSE['warn'][2]}. The check sets the action: drift is addressed by retraining, calibration by "
-                   "restricting scores to ranking, a coverage gap by a compensating control. A finding stays open until the "
-                   "data shows the action working.")
+    with panel(st.container(), "Findings and responses",
+               "Every failed validation test and monitoring check outside its limits · severity, urgency and response follow "
+               "the decision policy below"):
+        st.markdown(table_html(["Severity", "Check", "Source", "Result", "Urgency", "Response", "Status"], rows, bold=1,
+                               status=(0, 6), widths=[8, 13, 9, 20, 9, 32, 9]), unsafe_allow_html=True)
+        st.caption(f"**Decision policy.** The rating sets the urgency. High (a failed test or a breach) is "
+                   f"{RESPONSE['breach'][1]}: {RESPONSE['breach'][2]}. Medium (a warning) is {RESPONSE['warn'][1]}: "
+                   f"{RESPONSE['warn'][2]}. The check sets the response, from a template per check type filled with the "
+                   "finding's own figures. A finding stays open until the data shows the response working.")
     a, b = st.columns([1.2, 1])
     n_rows = len({f for rr in ranks(imp).values() for f in rr}) if imp else 0
     with panel(a, "Feature importance by version", "All features, in the current model's order · shade = mean absolute SHAP · "
