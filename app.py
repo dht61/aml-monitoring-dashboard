@@ -54,10 +54,10 @@ st.markdown(
 .fc-cm .c { border: 1px solid #e3e2dc; border-left: 4px solid #a3a29c; border-radius: 6px; padding: 8px 12px; background: #fff;
              display: flex; flex-direction: column; justify-content: center; }
 div[class*="st-key-go_"] { margin-top: auto; }
-.fc-table { width: 100%; border-collapse: collapse; font-size: 0.84rem; font-variant-numeric: tabular-nums; }
+.fc-table { width: 100%; border-collapse: collapse; table-layout: fixed; font-size: 0.84rem; font-variant-numeric: tabular-nums; }
 .fc-table th { text-align: left; font-weight: 600; color: #52514e; border: none; border-bottom: 1px solid #e3e2dc; padding: 6px 12px 6px 0; white-space: nowrap; background: none; }
-.fc-table td { border: none; border-bottom: 1px solid #f0efea; padding: 7px 12px 7px 0; vertical-align: top; }
-.fc-table td.n, .fc-table td.s { font-weight: 600; white-space: nowrap; }
+.fc-table td { border: none; border-bottom: 1px solid #f0efea; padding: 7px 12px 7px 0; vertical-align: top; overflow-wrap: break-word; }
+.fc-table td.n, .fc-table td.s { font-weight: 600; }
 .fc-find { display: flex; flex-direction: column; gap: 6px; height: 360px; overflow-y: auto; }
 .fc-find .f { border-left: 4px solid; border-radius: 6px; padding: 6px 10px; }
 .fc-find .t { font-size: 0.85rem; font-weight: 600; }
@@ -552,13 +552,14 @@ MITIGANT = {
 }
 
 
-def mitigation_status(key: str) -> tuple[str, str]:
-    """Evidence that the mitigant is working, where the data can show it; otherwise the finding stays open."""
+def mitigation_status(key: str) -> tuple[tuple[str, str], str]:
+    """Status, and the evidence that the mitigant is working where the data can show it; otherwise the finding is open."""
     if key == "Feature PSI" and vdays is not None:
         d = vdays.sort_values("date").iloc[-1]
         if d.live_psi < d.frozen_psi:
-            return "ok", f"Mitigant in place (retrained {d.live_psi:.2f} vs {d.frozen_psi:.2f} unchanged)"
-    return "warn", "Open"
+            return ("ok", "Mitigant in place"), f"; on {day(d.date, False)} the retrained model is at {d.live_psi:.2f} against " \
+                                                f"{d.frozen_psi:.2f} for v1.0 unchanged"
+    return ("warn", "Open"), ""
 
 
 def lead(label: str, text: str) -> str:
@@ -589,8 +590,9 @@ def findings_html(items: list[dict]) -> str:
         for i in items) + "</div>"
 
 
-def table_html(headers: list[str], rows: list[list], bold: int = 0, status: int | tuple = ()) -> str:
-    """A plain HTML table; `status` columns hold (status key, word) and are coloured."""
+def table_html(headers: list[str], rows: list[list], bold: int = 0, status: int | tuple = (),
+               widths: list[int] | None = None) -> str:
+    """A plain HTML table; `status` columns hold (status key, word) and are coloured; `widths` in percent per column."""
     status = (status,) if isinstance(status, int) else status
 
     def td(k, v):
@@ -600,7 +602,8 @@ def table_html(headers: list[str], rows: list[list], bold: int = 0, status: int 
         return f"<td class='n'>{escape(str(v))}</td>" if k == bold else f"<td>{escape(str(v))}</td>"
     head = "".join(f"<th>{escape(h)}</th>" for h in headers)
     body = "".join("<tr>" + "".join(td(k, v) for k, v in enumerate(r)) + "</tr>" for r in rows)
-    return f"<table class='fc-table'><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table>"
+    cols = "<colgroup>" + "".join(f"<col style='width:{w}%'>" for w in widths) + "</colgroup>" if widths else ""
+    return f"<table class='fc-table'>{cols}<thead><tr>{head}</tr></thead><tbody>{body}</tbody></table>"
 
 
 def progression_chart(metric: str, height: int, labels: bool = True) -> go.Figure:
@@ -882,8 +885,9 @@ def findings() -> list[list]:
     rows = []
     for it in status_items():
         sev, resp = RESPONSE.get(it["status"], RESPONSE["warn"])
-        rows.append([(it["status"], sev), it["name"], it["kind"], it["result"], resp,
-                     MITIGANT.get(it["key"], "Revalidate before further use"), mitigation_status(it["key"])])
+        status, evidence = mitigation_status(it["key"])
+        rows.append([(it["status"], sev), it["name"], it["kind"], it["result"] + evidence, resp,
+                     MITIGANT.get(it["key"], "Revalidate before further use"), status])
     return sorted(rows, key=lambda r: r[0][0] != "breach")
 
 
@@ -903,7 +907,7 @@ def insights() -> None:
                "Every failed validation test and monitoring check outside its limits · severity, response and mitigant follow "
                "the decision policy below"):
         st.markdown(table_html(["Severity", "Check", "Source", "Result", "Response", "Mitigant", "Status"], rows, bold=1,
-                               status=(0, 6)), unsafe_allow_html=True)
+                               status=(0, 6), widths=[8, 13, 9, 21, 22, 18, 9]), unsafe_allow_html=True)
         st.caption("**Decision policy.** A failed validation test or a breach is rated High: " + RESPONSE["breach"][1].lower()
                    + ". A warning is rated Medium: " + RESPONSE["warn"][1].lower() + ". The mitigant depends on the check: "
                    "drift is addressed by retraining, calibration by restricting scores to ranking, a coverage gap by a "
@@ -943,13 +947,15 @@ def validation_monitoring() -> None:
         else:
             rows = [[TEST_NAME.get(t.test, t.test), TEST_INFO.get(t.test, ""), t.criterion, t.result,
                      ("ok", "Pass") if t.status == "pass" else ("breach", "Fail")] for t in vtests.itertuples()]
-            st.markdown(table_html(["Test", "Purpose", "Criterion", "Result", "Outcome"], rows, status=4), unsafe_allow_html=True)
+            st.markdown(table_html(["Test", "Purpose", "Criterion", "Result", "Outcome"], rows, status=4,
+                                   widths=[17, 33, 27, 15, 8]), unsafe_allow_html=True)
     with panel(st.container(), "Monitoring checks",
                f"{N_BREACH} breach, {N_WARN} warnings · run on the {'live record' if LIVE_REC else 'test days'}, as they would "
                "be daily in production · limits are illustrative"):
         rows = [[CHECK_NAME.get(c["check"], c["check"]), CHECK_INFO.get(c["check"], ""), c["value"], c["detail"], c["limits"],
                  (c["status"], STATUS_WORD[c["status"]])] for c in CHECKS]
-        st.markdown(table_html(["Check", "Monitors", "Value", "Detail", "Limits", "Status"], rows, status=5), unsafe_allow_html=True)
+        st.markdown(table_html(["Check", "Monitors", "Value", "Detail", "Limits", "Status"], rows, status=5,
+                               widths=[15, 27, 10, 21, 18, 9]), unsafe_allow_html=True)
 
 
 # ---------- Alerts: the queue and why each alert fired ----------
@@ -1284,7 +1290,8 @@ def versions() -> None:
                 rows = [[TEST_NAME.get(t.test, t.test), t.criterion, t.result,
                          ("ok", "Pass") if t.status == "pass" else ("breach", "Fail")] for t in vtests.itertuples()]
                 st.markdown("**Launch validation**")
-                st.markdown(table_html(["Test", "Criterion", "Result", "Outcome"], rows, status=3), unsafe_allow_html=True)
+                st.markdown(table_html(["Test", "Criterion", "Result", "Outcome"], rows, status=3, widths=[26, 40, 22, 12]),
+                            unsafe_allow_html=True)
         with r:
             srch = rr["search"]
             if isinstance(srch, list) and srch:
