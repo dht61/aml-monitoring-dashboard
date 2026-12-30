@@ -580,14 +580,12 @@ def introduction() -> None:
             items = []
             for r in g.itertuples():
                 if r.kind == "Launch":
-                    tests = f"{int(ADOPTED.tests_passed)} of {int(ADOPTED.tests_total)} tests passed, " if ADOPTED is not None else ""
-                    items.append(f"{r.version} launched after full validation ({tests}validation PR-AUC {r.pr_auc:.3f})")
+                    items.append(f"{r.version} launched after full validation")
                     continue
                 what = (f"Scheduled retrain on {period(r.trained_on)}" if r.kind == "Data refresh"
                         else f"Model change, {str(r.change).split(': ', 1)[-1]}")
-                score = f"PR-AUC {r.pr_auc:.3f} vs {r.live_pr_auc:.3f}"
-                items.append(f"{what}: {r.version} promoted ({score})" if r.outcome == "Promoted" else
-                             f"{what}: {r.version} not promoted ({score}); {r.compared_with} retained")
+                items.append(f"{what}: {r.version} promoted" if r.outcome == "Promoted" else
+                             f"{what}: {r.version} not promoted; {r.compared_with} retained")
             lines.append(f"- **{day(d, False)}**\n" + "\n".join(f"  - {t}" for t in items))
         with panel(st.container(), "Version history",
                    "Each test day the live model is retrained on the latest four days and one model change is tested. A "
