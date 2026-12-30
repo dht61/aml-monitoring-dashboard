@@ -670,6 +670,37 @@ def documentation() -> None:
     explain_charts()
     section("Model", "What the model is and how a transfer becomes an alert.")
     how_it_works()
+    section("Rules", "The bank's current system, which the model is compared with. Written by hand from laundering "
+                     "patterns, not trained: the labels only pick each rule's setting.")
+    rules_table()
+
+
+def rules_table() -> None:
+    rank = dict(zip(sg.feature, sg["rank"]))
+
+    def reads(codes: str) -> str:
+        return ", ".join(f"{FEATURE_NAMES.get(c, c)} (#{rank[c]})" if c in rank else FEATURE_NAMES.get(c, c)
+                         for c in codes.split(", "))
+
+    with st.container(border=True):
+        card_head("Rules and the data they read",
+                  "Setting: the most precise on the training days that still fires on 1 in 10,000 transfers · "
+                  "# = the same fact's rank among the model's features · test: every rule on, no budget")
+        view = pd.DataFrame({"Rule": rules.rule, "Fires when": rules.scenario})
+        if "reads" in rules:
+            view["Reads (model features)"] = rules.reads.map(reads)
+            view["Ledger fields"] = rules.fields
+            view["Settings tried"] = rules.tried
+        view["Hit rate, training"] = rules.train_precision.map(pct)
+        view["Fires / day, test"] = rules.test_hits_per_day.map(num)
+        view["Caught, test"] = rules.test_caught.map(num)
+        view["Hit rate, test"] = rules.test_precision.map(pct)
+        view["Status"] = rules.status
+        tc = st.column_config.TextColumn
+        st.dataframe(view, hide_index=True, column_config={
+            "Fires when": tc(width="large"), "Reads (model features)": tc(width="large"),
+            "Hit rate, training": tc(help="Share of the rule's alerts that were laundering"),
+            "Status": tc(help="Keep at a 2%+ test hit rate, tune at 0.5-2%, else a candidate to retire (illustrative)")})
 
 
 def how_it_works() -> None:

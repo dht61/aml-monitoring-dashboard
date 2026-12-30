@@ -471,22 +471,29 @@ first_v = Fv("first_pair") == 1
 amt_cut = lambda pct: log_amt >= np.quantile(log_amt[tr], 1 - pct / 100)
 RULE_FAMILIES = [
     ("Fan-out", "Sender paid {k}+ new payees in the last 24 hours", "FAN-OUT, SCATTER-GATHER",
-     lambda k: Fv("s_new_payees_24h") >= k, [2, 3, 4, 5, 6, 8, 10, 15]),
+     lambda k: Fv("s_new_payees_24h") >= k, [2, 3, 4, 5, 6, 8, 10, 15],
+     ["s_new_payees_24h"], "Sender, Receiver, Timestamp"),
     ("Fan-in", "Receiver was paid by {k}+ new payers in the last 24 hours", "FAN-IN, GATHER-SCATTER",
-     lambda k: Fv("r_new_payers_24h") >= k, [2, 3, 4, 5, 6, 8, 10, 15]),
+     lambda k: Fv("r_new_payers_24h") >= k, [2, 3, 4, 5, 6, 8, 10, 15],
+     ["r_new_payers_24h"], "Sender, Receiver, Timestamp"),
     ("Rapid pass-through", "Sender received money in the last {k} h and pays a new payee", "STACK, CYCLE",
-     lambda k: (Fv("s_secs_since_prev_in") <= k * HOUR) & first_v, [1, 2, 4, 8, 24]),
+     lambda k: (Fv("s_secs_since_prev_in") <= k * HOUR) & first_v, [1, 2, 4, 8, 24],
+     ["s_secs_since_prev_in", "first_pair"], "Sender, Receiver, Timestamp"),
     ("Large first payment", "First payment to a new payee, in the top {k}% of amounts", "Any",
-     lambda k: first_v & amt_cut(k), [0.5, 1, 2, 5, 10]),
+     lambda k: first_v & amt_cut(k), [0.5, 1, 2, 5, 10],
+     ["first_pair", "log_amount_usd"], "Sender, Receiver, Amount, Currency"),
     ("Dormant then active", "Sender idle {k}+ days, then pays a new payee", "Any",
-     lambda k: (Fv("s_secs_since_prev_out") >= k * DAY) & first_v, [1, 2, 3, 4]),
+     lambda k: (Fv("s_secs_since_prev_out") >= k * DAY) & first_v, [1, 2, 3, 4],
+     ["s_secs_since_prev_out", "first_pair"], "Sender, Receiver, Timestamp"),
     ("Large cross-currency", "Currency-converting payment, in the top {k}% of amounts", "Any",
-     lambda k: (Fv("cross_currency") == 1) & amt_cut(k), [0.5, 1, 2, 5, 10]),
+     lambda k: (Fv("cross_currency") == 1) & amt_cut(k), [0.5, 1, 2, 5, 10],
+     ["cross_currency", "log_amount_usd"], "Amount, Payment currency, Receiving currency"),
 ]
 MIN_HITS = int(1e-4 * tr.sum())
 days_tr, days_va0 = df.loc[tr, "date"].nunique(), df.loc[va, "date"].nunique()
 RULES, rule_train, tune_rows = [], [], []
-for name, tmpl, typ, fn, grid in RULE_FAMILIES:
+RULE_DATA = {r[0]: (r[4], r[5], r[6]) for r in RULE_FAMILIES}  # settings tried, features read, ledger fields
+for name, tmpl, typ, fn, grid, *_ in RULE_FAMILIES:
     best = None
     for k in grid:
         h = fn(k)
@@ -1141,8 +1148,9 @@ for k, (rname, desc, typ, hit, tprec, thits) in enumerate(RULES):
     rule_rows.append({"rule": rname, "scenario": desc, "typologies": typ, "train_hits": thits,
                       "train_precision": tprec, "test_hits": int(m.sum()), "test_hits_per_day": m.sum() / days_te,
                       "test_caught": tp_, "test_precision": prec_te, "caught_only_by_this_rule": only,
-                      "status": status})
-write_dataset("rules", rule_rows, "The champion rules engine: each scenario's tuned threshold, training precision, and test-period hits, catches and precision with every rule switched on (no budget). Status: keep at 2%+ test precision, tune at 0.5-2%, else retire candidate (illustrative cut-offs).")
+                      "status": status, "tried": ", ".join(f"{g:g}" for g in RULE_DATA[rname][0]),
+                      "reads": ", ".join(RULE_DATA[rname][1]), "fields": RULE_DATA[rname][2]})
+write_dataset("rules", rule_rows, "The champion rules engine: each scenario's tuned threshold, the settings tried, the features and ledger fields it reads, training precision, and test-period hits, catches and precision with every rule switched on (no budget). Status: keep at 2%+ test precision, tune at 0.5-2%, else retire candidate (illustrative cut-offs).")
 
 write_dataset("rule_tuning", tune_rows, "Rule parameter analysis: for each rule and each candidate setting, hits a day and precision on the training days (where the setting is chosen) and the validation days. 'chosen' marks the tuned setting: best training precision with at least 0.01% of training transactions as hits.")
 

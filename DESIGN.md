@@ -162,7 +162,7 @@ What an investigator sees: which alerts to work, and why each one fired.
 
 ## Documentation
 
-Control first (the version story), then explanation, then the model itself.
+Control first (the version story), then explanation, then the model itself and the rules it is compared with.
 
 - **Live version, steps after launch, PR-AUC on the last day, launch tests passed:** what is live now, how many
   steps were tried and how many adopted, whether the live model beats v1.0 left alone, and v1.0's launch result.
@@ -204,6 +204,15 @@ Control first (the version story), then explanation, then the model itself.
 - **Model card:** purpose, data, split, label, features, settings, test results, known shortcuts, limitations,
   environment, and the fingerprints of the data, model and code.
   - Why: the standard one-page record, and what makes every number reproducible.
+- **Rules and the data they read:** the six rules the model is compared with, one row each:
+  - When it fires, the model features it reads (with each one's rank in the model), and the ledger fields behind
+    them.
+  - The settings tried and how one was picked: the most precise on the training days that still fires on 1 in
+    10,000 transfers.
+  - Its hit rate on training, and on test how often it fires, what it catches, its hit rate and a status (keep,
+    tune, or a candidate to retire).
+  - Why: every "vs rules" number depends on these rules, so they are documented as carefully as the model. Showing
+    the fields they read makes clear the model is given every fact the rules use, and more.
 
 ## Left out, and why
 
@@ -214,8 +223,8 @@ Control first (the version story), then explanation, then the model itself.
 - **Daily charts of alert volume, score drift and feature drift:** each is reduced to a monitoring check with
   limits. The daily data stays in the pipeline outputs.
 - **Typology coverage chart:** covered by a validation test, and the red flags show patterns per alert.
-- **Rules engine detail:** the rules are the benchmark, not the subject. The unproductive-rules check flags the one
-  finding worth acting on.
+- **Rule tuning charts:** the settings tried are listed in the rules table. A chart per rule would document the
+  benchmark in more detail than the model.
 - **Breakdown by payment type:** the shortcut (almost all laundering is ACH, a simulator quirk) is recorded in the
   model card and tested by "Not reliant on one feature".
 - **Operational metrics** (time to close an alert, case backlog, suspicious-report conversion, customer risk
