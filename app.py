@@ -635,7 +635,7 @@ def overview() -> None:
              help=f"Area under the precision-recall curve: ranking quality across all alert budgets (1 = perfect). "
                   f"Baseline rules {kpis.rules_pr_auc:.3f}; random ranking {kpis.baseline_pr_auc:.4f}."),
     ])
-    a, b = st.columns([1.5, 1])
+    a, b = st.columns([1.3, 1])
     with panel(a, "Detection rate by budget", "Test days · model and baseline rules · dashed line = selected budget",
                ("Insights", "performance")):
         show(budget_chart("recall", budget, 320), "ov_recall")
