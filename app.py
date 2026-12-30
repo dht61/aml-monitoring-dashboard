@@ -281,29 +281,38 @@ def scorecard() -> list[dict]:
     out = []
     drop = f"Warning at a {LIMITS['drop'][0]:.0%} fall, breach at {LIMITS['drop'][1]:.0%}"
     psi_lim = f"Warning at {LIMITS['psi'][0]:.2f}, breach at {LIMITS['psi'][1]:.2f}"
+    by_day = lambda vals: " · ".join(f"{day(d_, False)} {v_}" for d_, v_ in vals)
     out.append(dict(check="PR-AUC", value=f"{kpis.model_pr_auc:.3f}", detail=f"Validation {kpis.valid_pr_auc:.3f}", limits=drop,
+                    breakdown=by_day((r_.date, f"{r_.live_pr_auc:.3f}") for r_ in vdays.sort_values("date").itertuples())
+                    if vdays is not None else "",
                     status=grade(1 - kpis.model_pr_auc / kpis.valid_pr_auc, LIMITS["drop"]),
                     facts=dict(value=f"{kpis.model_pr_auc:.3f}", ref=f"{kpis.valid_pr_auc:.3f}")))
     m = at_budget("model", DEFAULT_BUDGET)
     ml = op_launch[(op_launch.method == "model") & (op_launch.budget_per_day == DEFAULT_BUDGET)].iloc[0]
+    test = daily[daily.period.str.startswith("Test")]
     out.append(dict(check="Detection rate", value=pct(m.recall), detail=f"Validation {pct(ml.valid_recall)}", limits=drop,
+                    breakdown=by_day((r_.date, pct(r_.model_recall)) for r_ in test.itertuples()),
                     status=grade(1 - m.recall / ml.valid_recall, LIMITS["drop"]),
                     facts=dict(value=pct(m.recall), ref=pct(ml.valid_recall))))
-    test = daily[daily.period.str.startswith("Test")]
     busy = test.loc[test.model_alerts.idxmax()]
     out.append(dict(check="Peak alert volume", value=num(busy.model_alerts), detail=f"{day(busy.date)} · budget {DEFAULT_BUDGET}",
+                    breakdown=by_day((r_.date, num(r_.model_alerts)) for r_ in test.itertuples()),
                     limits=f"Warning at +{LIMITS['volume'][0]:.0%}, breach at +{LIMITS['volume'][1]:.0%} over budget",
                     status=grade(busy.model_alerts / DEFAULT_BUDGET - 1, LIMITS["volume"]),
                     facts=dict(value=num(busy.model_alerts), day=day(busy.date), budget=DEFAULT_BUDGET)))
     sp_ = test.loc[test.score_psi.idxmax()]
     out.append(dict(check="Score PSI", value=f"{sp_.score_psi:.2f}", detail=day(sp_.date), limits=psi_lim,
+                    breakdown=by_day((r_.date, f"{r_.score_psi:.2f}") for r_ in test.itertuples()),
                     status=grade(sp_.score_psi, LIMITS["psi"]), facts=dict(value=f"{sp_.score_psi:.2f}", day=day(sp_.date))))
     fd = fdrift.loc[fdrift.psi.idxmax()]
     out.append(dict(check="Feature PSI", value=f"{fd.psi:.2f}", detail=f"{fd.label} · {day(fd.date)}", limits=psi_lim,
+                    breakdown=by_day((d_, f"{g_.psi.max():.2f}") for d_, g_ in fdrift.groupby("date")),
                     status=grade(fd.psi, LIMITS["psi"]), facts=dict(value=f"{fd.psi:.2f}", feature=fd.label, day=day(fd.date))))
     bands = calib[calib.n >= 100].assign(gap=lambda d: (d.mean_predicted - d.observed_rate).abs())
     cb = bands.loc[bands.gap.idxmax()]
     out.append(dict(check="Calibration gap", value=f"{cb.gap * 100:.1f} pts",
+                    breakdown=" · ".join(f"{r_.bin}: {r_.gap * 100:.0f} pts" for r_ in bands.sort_values("gap", ascending=False)
+                                         .head(3).itertuples()),
                     detail=f"Score band {cb.bin}: {cb.mean_predicted:.0%} predicted, {cb.observed_rate:.0%} observed",
                     limits=f"Warning at {LIMITS['calibration'][0] * 100:.0f} pts, breach at {LIMITS['calibration'][1] * 100:.0f} pts",
                     status=grade(cb.gap, LIMITS["calibration"]),
@@ -312,6 +321,8 @@ def scorecard() -> list[dict]:
     warns = dq[dq.status == "warn"]
     names = [DQ_NAMES.get(str(c).split(" (")[0], str(c).split(" (")[0]) for c in warns.check]
     out.append(dict(check="Data quality", value=f"{len(warns)} warnings", detail="; ".join(names).capitalize(),
+                    breakdown=f"{len(dq)} checks: {int((dq.status == 'pass').sum())} pass, {len(warns)} warning, "
+                              f"{int((dq.status == 'info').sum())} information",
                     limits=f"Warning at {LIMITS['data_checks'][0]}, breach at {LIMITS['data_checks'][1]}",
                     status=grade(len(warns), LIMITS["data_checks"]), facts=dict(names="; ".join(names))))
     if seg is not None:
@@ -321,6 +332,7 @@ def scorecard() -> list[dict]:
             warn_, breach_ = LIMITS["coverage"]
             below = ", ".join(pf[pf.recall < warn_].segment)
             out.append(dict(check="Payment-format coverage", value=pct(w.recall),
+                            breakdown=" · ".join(f"{r_.segment} {pct(r_.recall)}" for r_ in pf.sort_values("recall").itertuples()),
                             detail=f"Lowest: {w.segment}" + (f"; below {warn_:.0%}: {below}" if below else ""),
                             limits=f"Warning below {warn_:.0%}, breach below {breach_:.0%} (formats with 20+ laundering transfers)",
                             status="breach" if w.recall < breach_ else "warn" if w.recall < warn_ else "ok",
@@ -331,7 +343,13 @@ def scorecard() -> list[dict]:
             cur5 = [f for f, _ in prom.iloc[-1].importance[:5]]
             prev5 = [f for f, _ in prom.iloc[-2].importance[:5]]
             gone, new = [f for f in prev5 if f not in cur5], [f for f in cur5 if f not in prev5]
+            first = steps[steps.kind != "Launch"].iloc[0]
+            lineage = ([(str(first.compared_with), first.live_importance)] if isinstance(first.live_importance, list) else []) + \
+                [(r_.version, r_.importance) for r_ in prom.itertuples()]
+            per = [(lineage[k][0], len({f for f, _ in lineage[k][1][:5]} - {f for f, _ in lineage[k - 1][1][:5]}))
+                   for k in range(1, len(lineage))]
             out.append(dict(check="Top-driver stability", value=f"{len(new)} of 5 changed",
+                            breakdown=" · ".join(f"{v_}: {n_}" for v_, n_ in per),
                             detail=f"{prom.iloc[-2].version} to {prom.iloc[-1].version}" + (
                                 f": out {', '.join(FEATURE_NAMES.get(f, f) for f in gone)}; in {', '.join(FEATURE_NAMES.get(f, f) for f in new)}"
                                 if new else ""),
@@ -342,6 +360,7 @@ def scorecard() -> list[dict]:
                                        prev=prom.iloc[-2].version, cur=prom.iloc[-1].version)))
     dead = rules[~(rules.test_caught > 0)]
     out.append(dict(check="Unproductive baseline rules", value=f"{len(dead)} of {len(rules)}", detail=", ".join(dead.rule),
+                    breakdown=" · ".join(f"{r_.rule} {num(r_.test_caught)}" for r_ in rules.sort_values("test_caught").itertuples()),
                     limits=f"Warning at {LIMITS['dead_rules'][0]}, breach at {LIMITS['dead_rules'][1]}",
                     status=grade(len(dead), LIMITS["dead_rules"]), facts=dict(rules=", ".join(dead.rule))))
     return out
@@ -528,6 +547,46 @@ TEST_INFO = {
     "Within capacity": "Alert volume on the test days stays within the daily budget.",
 }
 CHECK_NAME = {"Score PSI": "Score drift (PSI)", "Feature PSI": "Feature drift (PSI)"}
+# Where each test and check sits: SR 11-7 validation elements for the tests, monitoring dimensions for the checks.
+TEST_CAT = {"Out-of-time performance": "Outcomes analysis", "Beats current rules": "Benchmarking",
+            "Sampling uncertainty": "Outcomes analysis", "No leakage": "Conceptual soundness",
+            "Graph features add value": "Conceptual soundness", "Not reliant on one feature": "Conceptual soundness",
+            "Calibration": "Outcomes analysis", "Daily stability": "Outcomes analysis", "Typology coverage": "Outcomes analysis",
+            "Within capacity": "Implementation and use"}
+TEST_METHOD = {
+    "Out-of-time performance": "PR-AUC on the three test days, never used for any decision, against the two validation days.",
+    "Beats current rules": "PR-AUC over the test days, and detection at the default budget, against the baseline rules.",
+    "Sampling uncertainty": "100 bootstrap resamples of the test transfers; 2.5th to 97.5th percentile of PR-AUC.",
+    "No leakage": "Refit with the training labels randomly permuted, same settings; PR-AUC on the test days.",
+    "Graph features add value": "Refit without the network features, same settings; fall in test PR-AUC.",
+    "Not reliant on one feature": "Refit without payment format, same settings; test PR-AUC kept.",
+    "Calibration": "Test transfers in 13 score bands; largest gap between mean prediction and observed rate in bands of "
+                   "100+ transfers.",
+    "Daily stability": "Detection at the default budget on each test day, against the rate over all test days.",
+    "Typology coverage": "Detection at the default budget for each laundering pattern in the patterns file, and for "
+                         "laundering outside them.",
+    "Within capacity": "Alerts per test day at the cut-off set on validation, against the budget.",
+}
+CHECK_CAT = {"PR-AUC": "Discrimination", "Detection rate": "Discrimination", "Peak alert volume": "Capacity",
+             "Score PSI": "Stability", "Feature PSI": "Stability", "Top-driver stability": "Stability",
+             "Calibration gap": "Calibration", "Data quality": "Data", "Payment-format coverage": "Coverage",
+             "Unproductive baseline rules": "Baseline"}
+CHECK_DEF = {
+    "PR-AUC": "PR-AUC of the live record over the test days, against v1.0 on validation; relative fall.",
+    "Detection rate": "Share of laundering in the alerts at the default budget, against v1.0 on validation; relative fall.",
+    "Peak alert volume": "Alerts at the default budget on the busiest test day, against the budget.",
+    "Score PSI": "PSI (10 bins) of each day's scores against the live model's scores on the days its cut-off was set.",
+    "Feature PSI": "PSI (10 bins) of each numeric feature each day against the live model's training days; largest shown.",
+    "Calibration gap": "Transfers in 13 score bands; largest gap between mean prediction and observed rate in bands of "
+                       "100+ transfers.",
+    "Data quality": "Data checks run before modelling (missing fields, amounts, duplicates, removed days) at warning.",
+    "Payment-format coverage": "Detection at the default budget for each payment format with 20+ laundering transfers; "
+                               "lowest shown.",
+    "Top-driver stability": "Top five features by mean absolute SHAP for each live version against the one before; "
+                            "number replaced.",
+    "Unproductive baseline rules": "Baseline rules that flagged no laundering on the test days, every rule on, no budget.",
+}
+CHECK_FREQ = {"Top-driver stability": "Each release", "Unproductive baseline rules": "Periodic review"}
 CHECK_INFO = {
     "PR-AUC": "Ranking quality on the test days, against validation.",
     "Detection rate": "Share of laundering detected at the default budget, against validation.",
@@ -927,7 +986,7 @@ def findings() -> list[list]:
 
 
 # Analytical insights: what the analysis shows and the recommendation it supports, each following an established
-# method and going to an owner for decision. The recommendation rules are written once, like a tuning policy:
+# method. The recommendation rules are written once, like a tuning policy:
 MAX_REVIEWS_PER_CASE = 5   # capacity: an extra block of alerts is worth staffing if it needs at most 5 reviews per case
 PRIORITY_PRECISION = 0.90  # prioritisation: a band of alerts this precise is worked first
 GUIDE_LIFT, GUIDE_SHARE = 3, 0.05  # investigator guidance: red flags 3x+ the base rate, present in 5%+ of laundering
@@ -958,8 +1017,8 @@ def recommended_budget() -> tuple[int, pd.DataFrame]:
 
 
 def analytical_insights() -> list[list]:
-    """Area, insight, recommendation, owner, basis, evidence. Every figure is computed; the recommendation follows the
-    rules above and goes to the owner for decision."""
+    """Area, insight, recommendation, basis, evidence. Every figure is computed; the recommendation follows the rules
+    above."""
     out = []
     n_days = int(kpis.test_days)
     rec, cs = recommended_budget()
@@ -977,7 +1036,7 @@ def analytical_insights() -> list[list]:
                     if rec > DEFAULT_BUDGET else
                     f"Hold at {DEFAULT_BUDGET} alerts a day: the next block needs {s1.reviews:.1f} reviews per extra case, "
                     f"above the limit of {MAX_REVIEWS_PER_CASE}.")
-        out.append(["Capacity", insight, decision, "Head of transaction monitoring", "Above/below-the-line tuning",
+        out.append(["Capacity", insight, decision, "Above/below-the-line tuning",
                     "Value of extra capacity"])
     m = op[op.method == "model"].set_index("budget_per_day")
     edges = [b_ for b_ in range(0, DEFAULT_BUDGET + 1, 100) if b_ == 0 or b_ in m.index]
@@ -994,7 +1053,7 @@ def analytical_insights() -> list[list]:
                     (f"Work alerts in score order and review the first {top_n} a day first; " if top_n else
                      "Work alerts in score order; ") +
                     f"the last band ({pct(bands[-1][2])}) is the first to defer when capacity is short.",
-                    "Investigations lead", "Risk-based alert prioritisation", "Value of extra capacity"])
+                    "Risk-based alert prioritisation", "Value of extra capacity"])
     if ind is not None:
         g = ind[(ind.test_lift >= GUIDE_LIFT) & (ind.test_recall >= GUIDE_SHARE)].sort_values("test_lift", ascending=False)
         drivers = ", ".join(sg.sort_values("rank").head(3).label)
@@ -1004,7 +1063,7 @@ def analytical_insights() -> list[list]:
             out.append(["Investigation", f"Red flags most associated with laundering on the test days: {flags}. The current "
                         f"model weighs {drivers} most.",
                         f"Investigator guidance: review the {', '.join(g.indicator).lower()} evidence first, and check "
-                        f"{drivers} on every alert.", "Investigations lead", "Typology red-flag indicators", "Red flags by lift"])
+                        f"{drivers} on every alert.", "Typology red-flag indicators", "Red flags by lift"])
     if combos is not None and len(combos):
         top = combos.iloc[-1]
         base = float(kpis.laundering_rate_pct) / 100
@@ -1013,7 +1072,7 @@ def analytical_insights() -> list[list]:
                     f"{ratio:.0f}x the average, yet the model alerts {pct(top.model_alerted)} of them (launch evaluation).",
                     "Candidate for the next model change: add the red-flag count as a feature, assessed as a challenger."
                     if ratio >= CANDIDATE_RATIO and top.model_alerted < CANDIDATE_ALERTED else
-                    "No change: the model already reflects the concentration of red flags.", "Model owner",
+                    "No change: the model already reflects the concentration of red flags.",
                     "Champion–challenger", "Red flags by lift"])
     if vdays is not None:
         d = vdays[vdays.live_version != vdays.live_version.iloc[0]]
@@ -1022,7 +1081,7 @@ def analytical_insights() -> list[list]:
             out.append(["Retraining", f"On the days after the first retrain, the live model detected {gain} more laundering "
                         f"transfers than v1.0 left unchanged ({gain / base_:+.0%}, top {int(d.budget.iloc[0])} a day).",
                         "Keep daily retraining as the default, promoted on schedule." if gain > 0 else
-                        "Review the retraining schedule: retraining did not improve detection.", "Model owner",
+                        "Review the retraining schedule: retraining did not improve detection.",
                         "Ongoing monitoring (SR 11-7)", "Feature drift"])
     return out
 
@@ -1070,17 +1129,16 @@ def insights() -> None:
                     if rec != DEFAULT_BUDGET else "hold at current"), color="off",
              help=f"Below-the-line analysis: the highest budget where each extra block of alerts needs at most "
                   f"{MAX_REVIEWS_PER_CASE} reviews per extra case."),
-        dict(label="Recommendations", value=str(len(rows_a)), help="Findings from the analysis, each with a recommendation for its owner."),
+        dict(label="Recommendations", value=str(len(rows_a)), help="Findings from the analysis, each with a recommendation."),
         dict(label="Control findings", value=str(len(rows)), delta=f"{n_high} high severity", color="off",
              help="Failed validation tests and monitoring checks outside their limits."),
         dict(label="Top risk driver", value=top[1] if top else "—", delta=f"current model {top[0]}" if top else None, color="off",
              help="The most important feature of the current model, by mean absolute SHAP."),
     ])
     with panel(st.container(), "Insights and recommendations",
-               "What the analysis shows and what it recommends · each follows an established method and goes to its owner "
-               "for decision"):
-        st.markdown(table_html(["Area", "Insight", "Recommendation", "Owner", "Basis", "Evidence"], rows_a,
-                               widths=[9, 33, 26, 10, 11, 11]), unsafe_allow_html=True)
+               "What the analysis shows and what it recommends · each follows an established method"):
+        st.markdown(table_html(["Area", "Insight", "Recommendation", "Basis", "Evidence"], rows_a,
+                               widths=[10, 38, 30, 11, 11]), unsafe_allow_html=True)
         st.caption(f"**Recommendation rules**, set in advance like a tuning policy. Capacity (below-the-line productivity): "
                    f"staff an extra block of alerts only if it needs at most "
                    f"{MAX_REVIEWS_PER_CASE} reviews per extra case found. Prioritisation: bands at least "
@@ -1139,17 +1197,23 @@ def validation_monitoring() -> None:
         if vtests is None:
             pending()
         else:
-            rows = [[TEST_NAME.get(t.test, t.test), TEST_INFO.get(t.test, ""), t.criterion, t.result,
-                     ("ok", "Pass") if t.status == "pass" else ("breach", "Fail")] for t in vtests.itertuples()]
-            st.markdown(table_html(["Test", "Purpose", "Criterion", "Result", "Outcome"], rows, status=4,
-                                   widths=[17, 33, 27, 15, 8]), unsafe_allow_html=True)
+            rows = [[TEST_NAME.get(t.test, t.test), TEST_CAT.get(t.test, ""), TEST_INFO.get(t.test, ""),
+                     TEST_METHOD.get(t.test, ""), t.criterion, t.result,
+                     ("ok", "Pass") if t.status == "pass" else ("breach", "Fail")]
+                    for t in vtests.sort_values("test", key=lambda c: c.map(lambda x: list(TEST_CAT).index(x)
+                                                                             if x in TEST_CAT else 99)).itertuples()]
+            st.markdown(table_html(["Test", "Category", "Purpose", "Method", "Criterion", "Result", "Outcome"], rows,
+                                   status=6, widths=[12, 10, 19, 23, 16, 13, 7]), unsafe_allow_html=True)
     with panel(st.container(), "Monitoring checks",
                f"{N_BREACH} breach, {N_WARN} warnings · run on the {'live record' if LIVE_REC else 'test days'}, as they would "
                "be daily in production · limits are illustrative"):
-        rows = [[CHECK_NAME.get(c["check"], c["check"]), CHECK_INFO.get(c["check"], ""), c["value"], c["detail"], c["limits"],
-                 (c["status"], STATUS_WORD[c["status"]])] for c in CHECKS]
-        st.markdown(table_html(["Check", "Monitors", "Value", "Detail", "Limits", "Status"], rows, status=5,
-                               widths=[15, 27, 10, 21, 18, 9]), unsafe_allow_html=True)
+        order = list(dict.fromkeys(CHECK_CAT.values()))
+        rows = [[CHECK_NAME.get(c["check"], c["check"]), CHECK_CAT.get(c["check"], ""), CHECK_DEF.get(c["check"], ""),
+                 CHECK_FREQ.get(c["check"], "Daily"), c.get("breakdown", ""), f"{c['value']} · {c['detail']}", c["limits"],
+                 (c["status"], STATUS_WORD[c["status"]])]
+                for c in sorted(CHECKS, key=lambda c: order.index(CHECK_CAT.get(c["check"], order[-1])))]
+        st.markdown(table_html(["Check", "Category", "Definition", "Frequency", "Breakdown", "Value", "Limits", "Status"], rows,
+                               status=7, widths=[10, 9, 22, 7, 17, 13, 14, 8]), unsafe_allow_html=True)
 
 
 # ---------- Alerts: the queue and why each alert fired ----------

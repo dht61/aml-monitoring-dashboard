@@ -160,19 +160,18 @@ computed from the data; every decision follows a rule written once, like the lim
 
 - **Recommended capacity, Recommendations, Control findings, Top risk driver:** the budget the capacity rule recommends, the
   number of insights, control findings with the number of high severity, and the current model's top feature.
-- **Insights and recommendations:** one row per area: insight, recommendation, owner, basis (the established method
-  it follows) and evidence. The analysis recommends; the owner decides.
+- **Insights and recommendations:** one row per area: insight, recommendation, basis (the established method it
+  follows) and evidence.
   - Capacity, by above/below-the-line tuning, the standard method for AML monitoring thresholds: the productivity of
-    each extra block of alerts against a floor (at most 5 reviews per case found). Owner: head of transaction monitoring.
+    each extra block of alerts against a floor (at most 5 reviews per case found).
   - Prioritisation, by risk-based alert prioritisation: bands of 100 in score order; bands at least 90% laundering
-    are worked first. Owner: investigations lead.
+    are worked first.
   - Investigation, by typology red-flag indicators: flags at least 3x the base rate and in at least 5% of laundering,
-    with the current model's top drivers. Owner: investigations lead.
+    with the current model's top drivers.
   - Model development, by champion–challenger: signals 10x the base rate that the model alerts less than half the
-    time become challenger candidates. Owner: model owner.
-  - Retraining, by ongoing monitoring (SR 11-7): live model against v1.0 left unchanged. Owner: model owner.
-  - Why: every figure is computed, every recommendation follows a rule set in advance, and each names the method and
-    the person who decides, as in a bank's governance.
+    time become challenger candidates.
+  - Retraining, by ongoing monitoring (SR 11-7): live model against v1.0 left unchanged.
+  - Why: every figure is computed, every recommendation follows a rule set in advance, and each names its method.
 - **Value of extra capacity:** for each budget step, the share of the extra alerts that is laundering, with the
   5-reviews-per-case limit. Evidence for the capacity and prioritisation decisions.
 - **Red flags by lift:** how much more often laundering occurs when each red flag fires (log scale), with the guidance
@@ -264,8 +263,9 @@ rules it is compared with.
 - **Validation and monitoring:** moved here from Insights, because they are control evidence.
   - **Threshold decision:** precision, recall and F1 on the validation days at each budget (v1.0 at launch). F1 is
     highest at 300, the default. Launch evidence, so it sits with the launch validation.
-  - **Validation tests:** the test register, as a full-width table: test, purpose (what it shows), criterion (set
-    before the run), result and outcome. Run once on v1.0 before launch.
+  - **Validation tests:** the test register, as a full-width table: test, category (the SR 11-7 validation element:
+    conceptual soundness, benchmarking, outcomes analysis, implementation and use), purpose, method (exactly how it is
+    computed), criterion (set before the run), result and outcome. Run once on v1.0 before launch.
     - Out-of-time performance: test PR-AUC at least 90% of validation. Checks it generalises.
     - Beats current rules: higher PR-AUC and detection at the same budget. The benchmark.
     - Sampling uncertainty: the bootstrap 95% range of test PR-AUC is narrower than 0.10. Checks the result isn't
@@ -278,8 +278,10 @@ rules it is compared with.
     - Typology coverage: every laundering pattern is detected at 30%+.
     - Within capacity: test alerts a day within 20% of the budget.
     - The cut-offs are illustrative. In a bank they would be agreed with model risk.
-  - **Monitoring checks:** what would run every day in production, run on the live record, as a full-width table: check, what it monitors,
-    value, detail, warning and breach limits, and status.
+  - **Monitoring checks:** what would run in production, run on the live record, as a full-width table: check,
+    category (discrimination, capacity, stability, calibration, data, coverage, baseline), definition (what and how),
+    frequency, breakdown (the figure for each day, band, segment or version, so the trend shows and not only the worst
+    value), value, warning and breach limits, and status.
     - PR-AUC and detection rate: a fall from validation.
     - Peak alert volume: the busiest day over the budget.
     - Score PSI: a shift in the score distribution.
