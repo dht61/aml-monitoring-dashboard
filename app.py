@@ -119,6 +119,8 @@ runs = load_opt("run_log")          # the launch run (v1.0) and its full validat
 steps = load_opt("versions")        # the timeline: launch, then each day a data refresh and a model change
 vdays = load_opt("version_days")    # each test day: the model live that morning vs v1.0 never changed
 days_ = load_opt("days")            # each day of data: role in the split, transfers, laundering
+typ = load_opt("typology_coverage") # detection by laundering pattern at the default budget
+seg = load_opt("segments")          # detection by payment format, bank, currency at the default budget
 
 FEATURE_NAMES = {
     "fmt": "Payment type", "s_pagerank": "Sender PageRank", "r_pagerank": "Receiver PageRank",
@@ -603,12 +605,12 @@ CHECK = {c_["check"]: c_ for c_ in CHECKS}
 TAB_SUMMARY = {
     "Overview": "Headline performance against the baseline rules at the selected budget, with the key risk drivers, "
                 "version history and open exceptions.",
-    "Insights": "Out-of-time ranking quality, calibration and stability, the evidence behind the alert threshold, the "
-                "validation test register and monitoring checks.",
+    "Insights": "Findings from the model and its versions and the decision taken on each: feature importance across "
+                "versions, drift and retraining, the alert threshold and detection by laundering pattern.",
     "Alerts": "A sample alert queue; for each alert, the red flags that triggered it (grounds for suspicion) and its "
               "SHAP score breakdown.",
-    "Documentation": "The version history with the criteria and outcome of every change, global explainability, the "
-                     "model card and the baseline rule definitions.",
+    "Documentation": "The version history with the criteria and outcome of every change, validation tests and "
+                     "monitoring checks, explainability, the model card and the baseline rule definitions.",
 }
 SPLIT_USE = {"Burn-in": "Feature history only", "Train": "Model fitting", "Validation": "Threshold and tree count",
              "Test": "All reported results"}
@@ -711,7 +713,7 @@ def overview() -> None:
             pending()
         else:
             show(progression_chart("pr_auc", 360, labels=False), "ov_versions")
-    with panel(c3, "Status", "Failed validation tests and monitoring exceptions", ("Insights", "status")):
+    with panel(c3, "Status", "Failed validation tests and monitoring exceptions", ("Documentation", "status")):
         flagged = status_items()
         if not flagged:
             st.success("All validation tests passed and all monitoring checks are within limits.")
@@ -719,25 +721,193 @@ def overview() -> None:
             st.markdown(findings_html(flagged), unsafe_allow_html=True)
 
 
-# ---------- Insights: discrimination, calibration, stability, and the checks behind them ----------
+# ---------- Insights: what the evidence shows and the decision taken on each finding ----------
+def lineage_importance() -> dict | None:
+    """Feature importance of each promoted version (mean absolute SHAP on the day it was assessed; v1.0 on the first test day)."""
+    if steps is None or "importance" not in steps.columns:
+        return None
+    after = steps[steps.kind != "Launch"]
+    out = {}
+    if isinstance(after.iloc[0].live_importance, list):
+        out[str(after.iloc[0].compared_with)] = dict(map(tuple, after.iloc[0].live_importance))
+    for r in after[after.outcome == "Promoted"].itertuples():
+        if isinstance(r.importance, list):
+            out[r.version] = dict(map(tuple, r.importance))
+    return out or None
+
+
+def ranks(imp: dict) -> dict:
+    return {v: {f: i + 1 for i, f in enumerate(sorted(d, key=d.get, reverse=True))} for v, d in imp.items()}
+
+
+def importance_heatmap(imp: dict, height: int) -> go.Figure:
+    vers, rk = list(imp), ranks(imp)
+    feats = sorted({f for v in vers for f, r in rk[v].items() if r <= 8}, key=lambda f: rk[vers[-1]].get(f, 99))
+    z = [[imp[v].get(f, np.nan) for v in vers] for f in feats]
+    text = [[f"#{rk[v][f]}" if f in rk[v] else "" for v in vers] for f in feats]
+    fig = go.Figure(go.Heatmap(z=z, x=vers, y=[FEATURE_NAMES.get(f, f) for f in feats], text=text, texttemplate="%{text}",
+                               textfont=dict(color="#0b0b0b", size=11), colorscale=[[0, "#f3f7fd"], [1, "#5b9be6"]],
+                               showscale=False, xgap=2, ygap=2,
+                               hovertemplate="%{y} · %{x}<br>mean absolute SHAP %{z:.3f} · rank %{text}<extra></extra>"))
+    fig.update_yaxes(autorange="reversed", showgrid=False)
+    fig.update_xaxes(side="top", showgrid=False)
+    return style(fig, height, legend=False)
+
+
+def drift_chart(height: int) -> go.Figure:
+    d = vdays.sort_values("date")
+    x = [day(v) for v in d.date]
+    fig = go.Figure()
+    fig.add_bar(x=x, y=d.frozen_psi, name="v1.0 unchanged", marker_color=RULES, customdata=d.frozen_psi_feature,
+                hovertemplate="v1.0 unchanged: %{y:.2f} · %{customdata}<extra></extra>")
+    fig.add_bar(x=x, y=d.live_psi, name="Live model, retrained daily", marker_color=MODEL,
+                customdata=np.stack([d.live_version, d.live_psi_feature], axis=-1),
+                hovertemplate="%{customdata[0]}: %{y:.2f} · %{customdata[1]}<extra></extra>")
+    fig.add_hline(y=LIMITS["psi"][1], line=dict(color=STATUS["breach"], dash="dash", width=1),
+                  annotation_text=f"breach {LIMITS['psi'][1]}", annotation_position="top left", annotation_font_color=INK_2)
+    fig.update_layout(barmode="group")
+    fig.update_yaxes(title="Largest feature PSI")
+    return style(fig, height, hover="x unified")
+
+
+def typology_chart(height: int) -> go.Figure:
+    t = typ.assign(name=[("No named pattern" if x in ("Not in a named pattern", "UNATTRIBUTED") else typology_name(x))
+                         for x in typ.typology]).sort_values("model_recall")
+    fig = go.Figure()
+    fig.add_bar(y=t.name, x=t.rules_recall, orientation="h", name="Baseline rules", marker_color=RULES,
+                hovertemplate="Baseline rules: %{x:.0%}<extra></extra>")
+    fig.add_bar(y=t.name, x=t.model_recall, orientation="h", name="Model", marker_color=MODEL, customdata=t.laundering_txns,
+                hovertemplate="%{y}: %{x:.0%} of %{customdata} detected<extra></extra>")
+    fig.add_vline(x=0.30, line=dict(color=INK_2, dash="dash", width=1), annotation_text="30% criterion",
+                  annotation_position="bottom right", annotation_font_color=INK_2)
+    fig.update_layout(barmode="group")
+    fig.update_xaxes(range=[0, 1], tickformat=".0%")
+    fig.update_yaxes(showgrid=False)
+    return style(fig, height)
+
+
+def findings() -> list[list]:
+    """Each finding: area, what the evidence shows, the decision taken, status, and where the evidence is."""
+    out = []
+    if vdays is not None:
+        d = vdays.sort_values("date").iloc[-1]
+        out.append(["Drift", f"Running counts drift by construction: by {day(d.date, False)}, v1.0 left unchanged reaches a "
+                    f"feature PSI of {d.frozen_psi:.2f} ({d.frozen_psi_feature}).",
+                    f"Retrain daily on the latest four days, promoted on schedule; the live model's PSI that day is "
+                    f"{d.live_psi:.2f}. A redesign with 72-hour windows (v1.1) was assessed and not promoted.",
+                    ("ok", "Actioned"), "Feature drift, below"])
+    if steps is not None:
+        mc = steps[steps.kind == "Model change"]
+        parts = [f"{str(r.change).split(': ', 1)[-1]}, {r.pr_auc - r.live_pr_auc:+.3f} PR-AUC (criterion: {r.rule})"
+                 for r in mc.itertuples()]
+        out.append(["Model design", "No design change outperformed the live model on its assessment day: " + "; ".join(parts) + ".",
+                    "Keep gradient boosting with the launch settings and features; revisit at the next model review.",
+                    ("ok", "Actioned"), "Version history, Documentation"])
+    if vtests is not None:
+        share = sg.groupby("group").mean_abs_shap.sum() / sg.mean_abs_shap.sum()
+        g = vtests.set_index("test").result
+        out.append(["Features", f"Network features carry {share.get('Graph', 0):.0%} of total importance; without them PR-AUC "
+                    f"falls from {g.get('Graph features add value', '')}.",
+                    "Keep the network features (PageRank, counterparties, pass-through).", ("ok", "Actioned"),
+                    "Validation tests, Documentation"])
+    if seg is not None:
+        pf = seg[seg.dimension == "Payment format"]
+        ach, other = pf[pf.segment == "ACH"], pf[pf.segment != "ACH"]
+        if len(ach):
+            a_ = ach.iloc[0]
+            keep = vtests.set_index("test").result.get("Not reliant on one feature", "") if vtests is not None else ""
+            other_txt = ("not detected" if other.caught.sum() == 0
+                         else f"detected at {other.caught.sum() / other.laundering.sum():.0%}")
+            out.append(["Features", f"Payment format dominates: {a_.laundering / pf.laundering.sum():.0%} of test laundering is ACH, "
+                        f"a quirk of the simulator, and {a_.alerts / max(pf.alerts.sum(), 1):.0%} of alerts at {DEFAULT_BUDGET} a "
+                        f"day are ACH. Laundering in other formats ({int(other.laundering.sum())} transfers) is {other_txt}.",
+                        f"Accepted for this dataset (without payment format, PR-AUC moves from {keep}). On real data the "
+                        "dependence would be challenged before approval and detection reported by payment format.",
+                        ("warn", "Open"), "Validation tests, Documentation"])
+    imp = lineage_importance()
+    if imp:
+        rk = ranks(imp)
+        vers = list(imp)
+        stable = [f for f in rk[vers[-1]] if all(rk[v].get(f, 99) <= 5 for v in vers)]
+        top = {f for v in vers for f, r in rk[v].items() if r <= 10}
+        swing = max(top, key=lambda f: max(rk[v].get(f, 99) for v in vers) - min(rk[v].get(f, 99) for v in vers))
+        lo, hi = min(rk[v][swing] for v in vers), max(rk[v][swing] for v in vers)
+        out.append(["Features", (f"{', '.join(FEATURE_NAMES.get(f, f) for f in stable)} stay in the top five in every live "
+                    "version; " if stable else "No feature stays in the top five in every live version; ") +
+                    f"mid-ranked features move between retrains, e.g. {FEATURE_NAMES.get(swing, swing)} between #{lo} and #{hi}.",
+                    "Record feature importance at every retrain; a change in the top five triggers a review.",
+                    ("ok", "Actioned"), "Feature importance by version, below"])
+    m = at_budget("model", DEFAULT_BUDGET)
+    f1 = 2 * m.valid_precision * m.valid_recall / (m.valid_precision + m.valid_recall)
+    out.append(["Threshold", f"On validation, F1 is highest at {DEFAULT_BUDGET} alerts a day ({f1:.2f}: {pct(m.valid_precision)} "
+                f"precision, {pct(m.valid_recall)} recall).",
+                f"Default budget of {DEFAULT_BUDGET} alerts a day; the score cut-off is set on validation and held for the test days.",
+                ("ok", "Actioned"), "Threshold decision, below"])
+    cal = CHECK["Calibration gap"]
+    out.append(["Calibration", f"Scores overstate the probability of laundering ({cal['detail'].lower()}); the calibration test fails.",
+                "Use scores for ranking only; add a calibration step before scores are shown as probabilities.",
+                ("warn", "Open"), "Validation tests, Documentation"])
+    if typ is not None:
+        unnamed = typ[typ.typology.isin(["Not in a named pattern", "UNATTRIBUTED"])]
+        named = typ[~typ.typology.isin(["Not in a named pattern", "UNATTRIBUTED"])]
+        if len(unnamed):
+            u = unnamed.iloc[0]
+            out.append(["Coverage", f"Laundering outside the named patterns ({int(u.laundering_txns)} transfers, "
+                        f"{u.laundering_txns / typ.laundering_txns.sum():.0%} of test laundering) is detected at {u.model_recall:.0%}; "
+                        f"named patterns at {named.model_recall.min():.0%} to {named.model_recall.max():.0%}.",
+                        "Develop features for activity outside known typologies; report detection by typology at each review.",
+                        ("warn", "Open"), "Detection by laundering pattern, below"])
+    dead = rules[~(rules.test_caught > 0)]
+    best = rules.loc[rules.test_caught.idxmax()]
+    out.append(["Baseline rules", f"{len(dead)} of {len(rules)} baseline rules detected nothing ({', '.join(dead.rule)}); "
+                f"{best.rule} detected the most laundering on test ({num(best.test_caught)}) but ranks low on its training hit rate.",
+                "For the baseline: retire the unproductive rules and rank rules on recent performance.",
+                ("warn", "Recommended"), "Baseline rules, Documentation"])
+    return out
+
+
 def insights() -> None:
-    peak, cal, fpsi = CHECK["Peak alert volume"], CHECK["Calibration gap"], CHECK["Feature PSI"]
+    rows = findings()
+    n_done = sum(r[3][1] == "Actioned" for r in rows)
+    imp = lineage_importance()
+    top = None
+    if imp:
+        last = list(imp)[-1]
+        top = (last, FEATURE_NAMES.get(max(imp[last], key=imp[last].get), ""))
     kpi_row([
-        dict(label="Test PR-AUC", value=f"{kpis.model_pr_auc:.3f}", delta=f"{kpis.model_pr_auc - kpis.valid_pr_auc:+.3f} vs validation",
-             help="Out-of-time result: the test days were not used for any modelling or threshold decision."),
-        dict(label="Calibration gap", value=cal["value"], delta=STATUS_WORD[cal["status"]], color="off",
-             help="Largest gap between predicted and observed laundering rate in any score band with at least 100 transfers."),
-        dict(label="Max feature PSI", value=fpsi["value"], delta=STATUS_WORD[fpsi["status"]], color="off",
-             help="Largest population stability index (PSI) of any feature on a test day, against validation. Below 0.1 is "
-                  "stable; above 0.25 is a breach."),
-        dict(label="Peak alerts per day", value=peak["value"], delta=f"budget {DEFAULT_BUDGET}", color="off",
-             help="Busiest test day against the daily alert budget."),
+        dict(label="Findings", value=str(len(rows)), help="What the launch validation and the version timeline show."),
+        dict(label="Actioned", value=str(n_done), help="Findings with a decision already in effect."),
+        dict(label="Open", value=str(len(rows) - n_done), help="Findings that need further work, or a recommendation for the baseline."),
+        dict(label="Top risk driver", value=top[1] if top else "—", delta=f"live model {top[0]}" if top else None, color="off",
+             help="The most important feature of the live model, by mean absolute SHAP."),
     ])
-    a, b = st.columns([2, 1])
-    with panel(a, "Detection rate by budget", "Test days · model and baseline rules · dashed line = selected budget"):
-        show(budget_chart("recall", budget, 320), "in_recall")
-    with panel(b, "Threshold decision", f"Validation days · F1 is highest at {DEFAULT_BUDGET} alerts per day, set as the default"):
+    with panel(st.container(), "Findings and decisions",
+               "What the evidence shows, the decision taken on each finding, and where the evidence is"):
+        st.markdown(table_html(["Area", "Finding", "Decision", "Status", "Evidence"], rows, status=3), unsafe_allow_html=True)
+    a, b = st.columns([1.2, 1])
+    n_rows = len({f for rr in ranks(imp).values() for f, r_ in rr.items() if r_ <= 8}) if imp else 0
+    height = max(320, 60 + 30 * n_rows)
+    with panel(a, "Feature importance by version", "Live versions in order · shade = mean absolute SHAP · # = rank"):
+        if imp:
+            show(importance_heatmap(imp, height), "in_imp")
+        else:
+            pending()
+    with panel(b, "Feature drift", "Largest feature PSI each test day · live model retrained daily against v1.0 unchanged"):
+        if vdays is None:
+            pending()
+        else:
+            show(drift_chart(height), "in_drift")
+    a, b = st.columns(2)
+    with panel(a, "Threshold decision", f"Validation days · F1 is highest at {DEFAULT_BUDGET} alerts per day, set as the default"):
         show(threshold_chart(320), "in_threshold")
+    with panel(b, "Detection by laundering pattern", f"Test days · {DEFAULT_BUDGET} alerts per day · criterion 30% per pattern"):
+        if typ is None:
+            pending()
+        else:
+            show(typology_chart(320), "in_typ")
+
+
+def validation_monitoring() -> None:
     with panel(st.container(), "Validation tests",
                (f"{N_PASS} of {len(vtests)} passed · run once on v1.0 before launch · criteria are illustrative and would be "
                 "agreed with model risk") if vtests is not None else None):
@@ -856,6 +1026,9 @@ def documentation() -> None:
                                "promoted on schedule with its changes recorded, and one model change on the same days, promoted "
                                "only if it meets its criteria against the live model. The live model scores the following day.")
     versions()
+    section("Validation and monitoring", "The tests v1.0 passed or failed before launch, and the checks that would run daily in "
+                                         "production, each with its purpose and limits.")
+    validation_monitoring()
     section("Explainability", "SHAP values measure each feature's contribution to a transfer's score, in log-odds; for each "
                               "transfer they sum exactly to the model's output.")
     explain_charts()

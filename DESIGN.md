@@ -132,51 +132,45 @@ Every card has a Details link to the page that explains it.
   warning (calibration appears once).
   - Why: exceptions only, each explained where it is shown. A reviewer sees what needs attention, and why it
     matters, without opening another tab.
+  - Details: Documentation, under Validation and monitoring.
 - **Row heights:** the charts in each Overview row are sized to match the card beside them, and every Details
   button sits at the bottom of its card, so cards and buttons line up across a row.
   - Details: Insights.
 
 ## Insights
 
-How well the model ranks, whether its scores can be trusted, and the evidence behind the threshold.
+What the evidence shows and the decision taken on each finding. Insights are findings that lead to a decision, not
+a second copy of the metrics.
 
-- **Test PR-AUC vs validation:** the out-of-time result against the days used for choices.
-  - Why: a large fall would mean the model was tuned to the validation days.
-- **Calibration gap:** the largest gap between predicted and actual laundering rate, in any score band with 100+
-  transfers.
-  - Why: if scores are shown to investigators as probabilities, they must be roughly right.
-- **Max feature PSI:** the largest shift of any input feature on a test day, against validation.
-  - Why: drift is the early warning that the model's inputs no longer look like what it learned from.
-- **Peak alerts / day:** the busiest test day against the budget.
-  - Why: an average can hide a day the team cannot handle.
-- **Detection rate by budget:** the same chart as the Overview, larger, as the anchor for this page.
-- **Threshold decision:** precision, recall and F1 on the validation days at each budget. The default budget is
-  the one with the best F1.
-  - Why: the threshold is a decision, and this is the evidence behind it. It was chosen on validation, never on
-    test.
-- **Validation tests:** the test register, as a full-width table: test, purpose (what it shows), criterion (set
-  before the run), result and outcome. Run once on v1.0 before launch.
-  - Out-of-time performance: test PR-AUC at least 90% of validation. Checks it generalises.
-  - Beats current rules: higher PR-AUC and detection at the same budget. The benchmark.
-  - Sampling uncertainty: the bootstrap 95% range of test PR-AUC is narrower than 0.10. Checks the result isn't
-    luck.
-  - No leakage: trained on shuffled labels, the model must score near random. Checks it isn't reading the answer.
-  - Graph features add value: PR-AUC falls by 0.01+ without them. Justifies the extra features.
-  - Not reliant on one feature: without payment type it keeps half its PR-AUC. Guards against one shortcut.
-  - Calibration: predicted vs observed within 10 points in every band with 100+ transfers.
-  - Daily stability: every test day detects at least 75% of the period rate.
-  - Typology coverage: every laundering pattern is detected at 30%+.
-  - Within capacity: test alerts a day within 20% of the budget.
-  - The cut-offs are illustrative. In a bank they would be agreed with model risk.
-- **Monitoring checks:** what would run every day in production, as a full-width table: check, what it monitors,
-  value, detail, warning and breach limits, and status.
-  - PR-AUC and detection rate: a fall from validation.
-  - Peak alert volume: the busiest day over the budget.
-  - Score PSI: a shift in the score distribution.
-  - Feature PSI: a shift in any input.
-  - Calibration gap.
-  - Data quality: warnings from the checks run before modelling.
-  - Unproductive rules: rules that caught nothing. A finding about the rules, not the model.
+- **Findings, Actioned, Open, Top risk driver:** how many findings there are, how many have a decision already in
+  effect, how many remain open, and the live model's most important feature.
+- **Findings and decisions:** one row per finding: area, finding, decision, status (Actioned, Open, Recommended)
+  and where the evidence is. Every number in it is computed from the data, so it stays true when the data changes.
+  - Drift: running counts drift by construction, so the model is retrained daily (live drift against v1.0 left
+    unchanged). Actioned.
+  - Model design: no model change beat the live model, so the launch design is kept. Actioned.
+  - Network features: about a third of importance; PR-AUC falls sharply without them, so they are kept. Actioned.
+  - Payment format: most laundering is ACH and every alert at the default budget is ACH; laundering paid in other
+    formats is not detected. Accepted for this data, open for real data.
+  - Importance stability: the top features hold across retrains, mid-ranked ones move, so importance is recorded at
+    every retrain. Actioned.
+  - Threshold: F1 is highest at 300 a day, so that is the default. Actioned.
+  - Calibration: scores overstate probability, so they are used for ranking only. Open.
+  - Coverage: laundering outside the named patterns is rarely detected. Open.
+  - Baseline rules: two rules detect nothing and the best rule ranks low. Recommended for the baseline.
+  - Why: a reviewer wants to know what was learned and what was done about it, with the evidence one click away.
+- **Feature importance by version:** a heatmap of the live versions in order (v1.0, then each promoted retrain), one
+  row per feature in any version's top eight. Shade = mean absolute SHAP on the day the version was assessed, label
+  = rank.
+  - Why: tracks which features the model relies on as it is retrained, and shows which are stable.
+- **Feature drift:** the largest feature PSI on each test day, for the live model (retrained daily) and for v1.0 left
+  unchanged, with the 0.25 breach line.
+  - Why: the evidence behind the retraining decision.
+- **Threshold decision:** precision, recall and F1 on the validation days at each budget. F1 is highest at 300.
+  - Why: the evidence behind the default budget.
+- **Detection by laundering pattern:** detection rate per pattern at the default budget, model and baseline rules,
+  with the 30% criterion.
+  - Why: the evidence behind the coverage finding.
 
 ## Alerts
 
@@ -200,7 +194,8 @@ What an investigator sees: which alerts to work, and why each one fired.
 
 ## Documentation
 
-Control first (the version story), then explanation, then the model itself and the rules it is compared with.
+Control first (the version story, then validation and monitoring), then explanation, then the model itself and the
+rules it is compared with.
 
 - **Live version, candidates since launch, PR-AUC on the final test day, launch tests passed:** what is live now, how many
   candidates were assessed and how many promoted, whether the live model beats v1.0 left alone, and v1.0's launch result.
@@ -233,6 +228,30 @@ Control first (the version story), then explanation, then the model itself and t
   - For the parameter search, each setting's score.
   - The report, to read or download: the launch validation report, or the timeline report.
   - Why: any decision can be traced back to its evidence.
+- **Validation and monitoring:** moved here from Insights, because they are control evidence.
+  - **Validation tests:** the test register, as a full-width table: test, purpose (what it shows), criterion (set
+    before the run), result and outcome. Run once on v1.0 before launch.
+    - Out-of-time performance: test PR-AUC at least 90% of validation. Checks it generalises.
+    - Beats current rules: higher PR-AUC and detection at the same budget. The benchmark.
+    - Sampling uncertainty: the bootstrap 95% range of test PR-AUC is narrower than 0.10. Checks the result isn't
+      luck.
+    - No leakage: trained on shuffled labels, the model must score near random. Checks it isn't reading the answer.
+    - Graph features add value: PR-AUC falls by 0.01+ without them. Justifies the extra features.
+    - Not reliant on one feature: without payment type it keeps half its PR-AUC. Guards against one shortcut.
+    - Calibration: predicted vs observed within 10 points in every band with 100+ transfers.
+    - Daily stability: every test day detects at least 75% of the period rate.
+    - Typology coverage: every laundering pattern is detected at 30%+.
+    - Within capacity: test alerts a day within 20% of the budget.
+    - The cut-offs are illustrative. In a bank they would be agreed with model risk.
+  - **Monitoring checks:** what would run every day in production, as a full-width table: check, what it monitors,
+    value, detail, warning and breach limits, and status.
+    - PR-AUC and detection rate: a fall from validation.
+    - Peak alert volume: the busiest day over the budget.
+    - Score PSI: a shift in the score distribution.
+    - Feature PSI: a shift in any input.
+    - Calibration gap.
+    - Data quality: warnings from the checks run before modelling.
+    - Unproductive rules: rules that caught nothing. A finding about the rules, not the model.
 - **Feature importance:** the average SHAP effect of each feature over 20,000 test transfers, coloured by group
   (transaction, velocity, graph).
   - Why: global explanation. It shows which kinds of evidence the model uses.

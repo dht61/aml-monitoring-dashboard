@@ -15,15 +15,17 @@ height.
 - **Introduction**: purpose, the data split, the approach, key results, the version history and a card for each tab.
 - **Overview**: alerts / day, detection rate, false positive rate, PR-AUC; the main charts (detection by budget,
   alert outcomes, top drivers, versions, status). Each card's Details button opens the page behind it.
-- **Insights**: discrimination, calibration and stability. Detection by budget, the threshold decision (validation
-  precision / recall / F1), the validation test register and the monitoring checks.
+- **Insights**: findings and decisions. Each finding (drift, model design, features, threshold, calibration,
+  coverage, baseline rules) with the decision taken and its status, then the evidence: feature importance across the
+  live versions, feature drift with and without retraining, the threshold decision and detection by laundering pattern.
 - **Alerts**: caught, missed, false positives, precision; the alert queue; for the selected alert, the red flags that
   fired (grounds for suspicion) and its SHAP score breakdown.
 - **Documentation**: the versions as one story.
   - Launch, then new data and model changes in the order they happened: a strip of version cards, the two decision
     rules for each version, the live model against v1.0 left unchanged, the version log, and each version's detail
     and report.
-  - Then explainability (SHAP importance and summary), how the model works, and the model card.
+  - Then validation and monitoring (the test register and the daily checks), explainability (SHAP importance and
+    summary), how the model works, and the model card.
   - Then the baseline rules: a minimal rule set illustrating how a current system might operate. Each rule's
     description, condition, features, ledger fields, thresholds tested, and precision and volume on test.
 
