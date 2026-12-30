@@ -103,6 +103,7 @@ vtests = load_opt("validation_tests")
 runs = load_opt("run_log")          # the launch run (v1.0) and its full validation
 steps = load_opt("versions")        # the timeline: launch, then each day a data refresh and a model change
 vdays = load_opt("version_days")    # each test day: the model live that morning vs v1.0 never changed
+days_ = load_opt("days")            # each day of data: role in the split, transfers, laundering
 
 FEATURE_NAMES = {
     "fmt": "Payment type", "s_pagerank": "Sender PageRank", "r_pagerank": "Receiver PageRank",
@@ -370,16 +371,28 @@ with st.sidebar:
                "- **Documentation**: version history, explainability, model card and baseline rules")
     st.divider()
     budget = st.select_slider("Alert budget / day", options=BUDGETS, key="budget",
-                              help="Daily alert capacity. The threshold is set on validation and applied to test unchanged.")
+                              help="All figures on every tab update with this setting.")
     st.button("Reset", disabled=budget == DEFAULT_BUDGET,
               on_click=lambda: st.session_state.update(budget=DEFAULT_BUDGET))
-    st.caption(f"Default {DEFAULT_BUDGET} · best F1 on validation")
+    st.caption("Alerts investigators can review per day: the model's score threshold is set to produce this volume on "
+               "the validation days, then applied unchanged to the test days (default "
+               f"{DEFAULT_BUDGET}, the best balance of precision and recall on validation).")
     st.divider()
-    st.caption(
-        "**Data** IBM AML HI-Small (synthetic)  \n"
-        f"**Model** {CARD.get('Model type', 'LightGBM')} v1.0 at launch · live {LIVE_VERSION}  \n"
-        f"**Baseline** 6-scenario rules  \n**Test** {period(kpis.test_period)}"
-    )
+    st.markdown("**Specification**")
+    spec = [f"**Data** IBM AML HI-Small (synthetic), {period(f'{days_.date.min()} to {days_.date.max()}')}, "
+            f"{short(days_.transactions.sum())} transfers"] if days_ is not None else ["**Data** IBM AML HI-Small (synthetic)"]
+    if days_ is not None:
+        for role, g in days_.groupby("role", sort=False):
+            span = period(f"{g.date.min()} to {g.date.max()}") if len(g) > 1 else day(g.date.iloc[0], False)
+            spec.append(f"**{role}** {span} · features only" if role == "Burn-in" else
+                        f"**{role}** {span} · {short(g.transactions.sum())} transfers · {int(g.laundering.sum()):,} laundering")
+    if ADOPTED is not None:
+        spec.append(f"**Model** {CARD.get('Model type', '')} (scikit-learn) · {int(ADOPTED.features)} features · "
+                    f"{int(ADOPTED.trees)} trees")
+    spec += [f"**Versions** v1.0 at launch · live {LIVE_VERSION}",
+             f"**Baseline** {len(rules)} rules, thresholds tuned on the training days",
+             "**Explainability** SHAP (TreeExplainer)"]
+    st.caption("  \n".join(spec))
 
 m_row, r_row = at_budget("model", budget), at_budget("rules", budget)
 

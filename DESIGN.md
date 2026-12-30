@@ -60,8 +60,13 @@ A model changes in two ways, and the versions are shown as one story that mixes 
   - The model's score threshold is the cut that gives this many alerts on the validation days. It is applied to
     the test days unchanged.
   - Every performance number follows the slider.
+  - A one-sentence note under the slider says what the budget is, how the threshold follows from it, and why the
+    default is 300 (the best balance of precision and recall on validation).
   - Why: alert capacity is the real constraint in a monitoring team. Accuracy only means something at a stated
     workload.
+- **Specification (sidebar):** the data, each part of the split (dates, transfers, laundering), the model (type,
+  features, trees), the versions (launch and live), the baseline and the explainability method.
+  - Why: the facts every number on the dashboard rests on, in one place, visible from every tab.
 - **Header line:** the test period, transfers, laundering count, the version these pages show (v1.0 as launched),
   the version live now, and the current budget.
   - Why: every number on the page depends on these, so they are stated once. The Overview, Insights and Alerts
