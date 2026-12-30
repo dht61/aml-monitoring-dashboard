@@ -163,7 +163,8 @@ description of the dataset last.
   engineered features, and the data-quality result.
 - **Distributions and drift:**
   - Feature drift by day: PSI of every numeric feature against the training days of the model live that day, banded
-    stable, watch and breach. Read across a row to see whether a feature's drift persists or retraining fixes it; read
+    stable, watch and breach, plus a column for the current model on the last day (it has no live day yet; the last
+    day is not in its training days). The monitoring check uses the live columns only. Read across a row to see whether a feature's drift persists or retraining fixes it; read
     down a column to see how many features drift on a day.
   - Largest drift, retrained against unchanged: the evidence for daily retraining.
   - Drift by construction: the largest PSI among history-dependent features (running counts and anything built on

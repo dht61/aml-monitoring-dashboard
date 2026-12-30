@@ -165,6 +165,12 @@ FEATURE_NAMES = {
 }
 for _df in (sg, sp, sl, fdrift):
     _df["label"] = _df.feature.map(FEATURE_NAMES).fillna(_df.label)
+if "role" not in fdrift.columns:
+    fdrift["role"] = "live"
+if "version" not in fdrift.columns:
+    fdrift["version"] = ""
+# the monitoring checks use the live record only; the current model's drift on the last day is shown alongside it
+fdrift_live = fdrift[fdrift.role == "live"]
 
 
 def typology_name(t: str) -> str:
@@ -310,9 +316,9 @@ def scorecard() -> list[dict]:
     out.append(dict(check="Score PSI", value=f"{sp_.score_psi:.2f}", detail=day(sp_.date), limits=psi_lim,
                     breakdown=by_day((r_.date, f"{r_.score_psi:.2f}") for r_ in test.itertuples()),
                     status=grade(sp_.score_psi, LIMITS["psi"]), facts=dict(value=f"{sp_.score_psi:.2f}", day=day(sp_.date))))
-    fd = fdrift.loc[fdrift.psi.idxmax()]
+    fd = fdrift_live.loc[fdrift_live.psi.idxmax()]
     out.append(dict(check="Feature PSI", value=f"{fd.psi:.2f}", detail=f"{fd.label} · {day(fd.date)}", limits=psi_lim,
-                    breakdown=by_day((d_, f"{g_.psi.max():.2f}") for d_, g_ in fdrift.groupby("date")),
+                    breakdown=by_day((d_, f"{g_.psi.max():.2f}") for d_, g_ in fdrift_live.groupby("date")),
                     status=grade(fd.psi, LIMITS["psi"]), facts=dict(value=f"{fd.psi:.2f}", feature=fd.label, day=day(fd.date))))
     bands = calib[calib.n >= 100].assign(gap=lambda d: (d.mean_predicted - d.observed_rate).abs())
     cb = bands.loc[bands.gap.idxmax()]
@@ -1080,16 +1086,19 @@ def pattern_chart(height: int) -> go.Figure:
     return style(fig, height, legend=False)
 
 
+def drift_column(d_: str, v_: str, role: str) -> str:
+    return f"{day(d_)} · {v_}" + (" (current)" if role == "current" else "")
+
+
 def psi_heatmap(height: int) -> go.Figure:
-    fd = fdrift.copy()
+    fd = fdrift.assign(col=[drift_column(d_, v_, r_) for d_, v_, r_ in zip(fdrift.date, fdrift.version, fdrift.role)],
+                       o=(fdrift.role == "current").astype(int))
+    cols = list(dict.fromkeys(fd.sort_values(["o", "date"]).col))
     order = fd.groupby("label").psi.max().sort_values(ascending=False).index.tolist()
-    dates = sorted(fd.date.unique())
-    ver = fd.groupby("date").version.first() if "version" in fd.columns else {}
-    x = [f"{day(d_)} · {ver[d_]}" if len(ver) else day(d_) for d_ in dates]
-    piv = fd.pivot_table(index="label", columns="date", values="psi").reindex(index=order, columns=dates)
+    piv = fd.pivot_table(index="label", columns="col", values="psi").reindex(index=order, columns=cols)
     lo, hi = LIMITS["psi"]
     band = piv.map(lambda v: np.nan if pd.isna(v) else (0 if v < lo else 1 if v < hi else 2))
-    fig = go.Figure(go.Heatmap(z=band.to_numpy(), x=x, y=order, text=piv.map(lambda v: f"{v:.2f}").to_numpy(),
+    fig = go.Figure(go.Heatmap(z=band.to_numpy(), x=cols, y=order, text=piv.map(lambda v: f"{v:.2f}").to_numpy(),
                                texttemplate="%{text}", textfont=dict(size=11, color="#0b0b0b"), zmin=0, zmax=2, showscale=False,
                                colorscale=[[0, "#e6f4e6"], [0.33, "#e6f4e6"], [0.34, "#fbe8bd"], [0.66, "#fbe8bd"],
                                            [0.67, "#f5c9c9"], [1, "#f5c9c9"]], xgap=2, ygap=2,
@@ -1099,13 +1108,13 @@ def psi_heatmap(height: int) -> go.Figure:
     return style(fig, height, legend=False)
 
 
-def bins_chart(feature_label: str, date: str, height: int) -> go.Figure:
-    b = fbins[(fbins.label == feature_label) & (fbins.date == date)].sort_values("bin")
+def bins_chart(feature_label: str, date: str, version: str, height: int) -> go.Figure:
+    b = fbins[(fbins.label == feature_label) & (fbins.date == date) & (fbins.version == version)].sort_values("bin")
     rng_txt = [f"{lo:,.3g} to {hi:,.3g}" for lo, hi in zip(b.lo, b.hi)]
     fig = go.Figure()
     fig.add_bar(x=b.bin, y=b.ref_share, name="Reference (live model's training days)", marker_color=RULES,
                 customdata=rng_txt, hovertemplate="Decile %{x} (%{customdata}): %{y:.1%}<extra></extra>")
-    fig.add_bar(x=b.bin, y=b.cur_share, name=f"{day(date)}", marker_color=MODEL,
+    fig.add_bar(x=b.bin, y=b.cur_share, name=f"{day(date)} · {version}", marker_color=MODEL,
                 customdata=np.stack([rng_txt, b.contribution], axis=-1),
                 hovertemplate="Decile %{x} (%{customdata[0]}): %{y:.1%} · PSI contribution %{customdata[1]:.3f}<extra></extra>")
     fig.update_layout(barmode="group")
@@ -1154,7 +1163,8 @@ def data_tab() -> None:
                                        "below 0.1 is stable, 0.1 to 0.25 is watch, above 0.25 is a breach.")
     a, b = st.columns([1.3, 1])
     with panel(a, "Feature drift by day", "PSI of every numeric feature against the training days of the model live that "
-                                          "day · green = stable, amber = watch, red = breach"):
+                                          "day, and of the current model on the last day · green = stable, amber = watch, "
+                                          "red = breach"):
         show(psi_heatmap(60 + 21 * fdrift.label.nunique()), "dt_psi")
     with b:
         with panel(st.container(), "Largest drift: retrained against unchanged",
@@ -1166,8 +1176,8 @@ def data_tab() -> None:
         with panel(st.container(), "Drift by construction",
                    "Features that depend on how much history exists grow as history accumulates, so they drift even when "
                    "behaviour does not; pure 1-hour and 24-hour counts do not"):
-            hd = fdrift[fdrift.feature.isin(HISTORY_DEPENDENT)]
-            pw = fdrift[fdrift.feature.isin(PURE_WINDOW)]
+            hd = fdrift_live[fdrift_live.feature.isin(HISTORY_DEPENDENT)]
+            pw = fdrift_live[fdrift_live.feature.isin(PURE_WINDOW)]
             if len(hd) and len(pw):
                 h_, w_ = hd.loc[hd.psi.idxmax()], pw.loc[pw.psi.idxmax()]
                 st.markdown(f"- **History-dependent** (running counts, first payments between accounts): largest PSI "
@@ -1185,12 +1195,15 @@ def data_tab() -> None:
             labels = fbins.groupby("label").contribution.sum().sort_values(ascending=False).index.tolist()
             c1, c2 = st.columns(2)
             feat = c1.selectbox("Feature", labels, key="dt_feat", label_visibility="collapsed")
-            dts = sorted(fbins.date.unique())
-            dsel = c2.selectbox("Day", dts, index=len(dts) - 1, key="dt_day", format_func=day, label_visibility="collapsed")
-            b_ = fbins[(fbins.label == feat) & (fbins.date == dsel)]
-            st.caption(f"PSI {b_.contribution.sum():.2f} on {day(dsel)} · model live that day: {b_.version.iloc[0]}"
-                       if len(b_) else "")
-            show(bins_chart(feat, dsel, 300), "dt_bins")
+            role = fbins.role if "role" in fbins.columns else pd.Series("live", index=fbins.index)
+            combos = (fbins.assign(role=role, o=(role == "current").astype(int))[["date", "version", "role", "o"]]
+                      .drop_duplicates().sort_values(["o", "date"]))
+            opts = [(r_.date, r_.version, r_.role) for r_ in combos.itertuples()]
+            dsel, vsel, rsel = c2.selectbox("Day and model", opts, index=len([o for o in opts if o[2] == "live"]) - 1,
+                                            key="dt_day", format_func=lambda o: drift_column(*o), label_visibility="collapsed")
+            b_ = fbins[(fbins.label == feat) & (fbins.date == dsel) & (fbins.version == vsel)]
+            st.caption(f"PSI {b_.contribution.sum():.2f} · {drift_column(dsel, vsel, rsel)}" if len(b_) else "")
+            show(bins_chart(feat, dsel, vsel, 300), "dt_bins")
     with panel(b, "Score distribution", "Pick a day · grey = reference (the days its cut-off was set on), blue = the day · "
                                         "dashed = the cut-off for the default budget"):
         if sbins is None:

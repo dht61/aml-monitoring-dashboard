@@ -928,10 +928,16 @@ if LIVE:
                         "model_precision": tp / fm_.sum() if fm_.sum() else None, "model_recall": tp / yy.sum() if yy.sum() else None,
                         "rules_alerts": int(fr_.sum()), "rules_recall": int((fr_ & (yy == 1)).sum()) / yy.sum() if yy.sum() else None,
                         "score_psi": psi(record[d_]["ref_scores"], live_p[rd_]), "cutoff": float(cut[d_][budget])})
-        drift_l += [{"date": d_, "feature": c_, "label": LABEL[c_], "psi": v_, "version": record[d_]["version"]}
+        drift_l += [{"date": d_, "feature": c_, "label": LABEL[c_], "psi": v_, "version": record[d_]["version"], "role": "live"}
                     for c_, v_ in record[d_]["psi_all"]]
-    bins_l = [{"date": d_, "version": record[d_]["version"], "feature": c_, "label": LABEL[c_], **b_}
+    # the current model has no live day yet; its drift on the last test day (its assessment day, not in its training days)
+    cur_stats = day_stats(live, test_days[-1])
+    drift_l += [{"date": test_days[-1], "feature": c_, "label": LABEL[c_], "psi": v_, "version": live_ver, "role": "current"}
+                for c_, v_ in cur_stats["psi_all"]]
+    bins_l = [{"date": d_, "version": record[d_]["version"], "role": "live", "feature": c_, "label": LABEL[c_], **b_}
               for d_ in test_days for c_, bl in record[d_]["bins_all"] for b_ in bl]
+    bins_l += [{"date": test_days[-1], "version": live_ver, "role": "current", "feature": c_, "label": LABEL[c_], **b_}
+               for c_, bl in cur_stats["bins_all"] for b_ in bl]
     write_dataset("live_feature_bins", bins_l, "Live record: for each numeric feature and test day, the reference deciles (the "
                   "live model's training days), each side's share and each bin's contribution to the PSI.")
     edges_s = np.arange(-7.0, 0.001, 0.25)
@@ -950,7 +956,7 @@ if LIVE:
     write_dataset("live_daily", daily_l, "Live record per test day: the model live that morning, volume, alerts, detection, and "
                   "drift of its scores against the days its cut-off was set on.")
     write_dataset("live_feature_drift", drift_l, "Live record: PSI of each numeric feature per test day, against the training days "
-                  "of the model live that morning.")
+                  "of the model live that morning (role 'live'); and for the current model on the last test day (role 'current').")
     pt_, yt_ = live_p[te], y[te]
     edges = np.array([0, 0.001, 0.01, 0.05, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0 + 1e-9])
     idx_ = np.clip(np.searchsorted(edges, pt_, side="right") - 1, 0, len(edges) - 2)
