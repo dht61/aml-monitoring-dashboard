@@ -365,10 +365,14 @@ with st.sidebar:
                "daily alert budget. The dashboard sets out performance against a rules baseline, out-of-time "
                "validation, alert-level explainability, and version control with documented decisions.")
     st.markdown("**Tabs**")
-    st.caption("- **Overview**: headline results and exceptions\n"
-               "- **Insights**: discrimination, calibration, stability and the threshold decision\n"
-               "- **Alerts**: the alert queue and the reasons behind each alert\n"
-               "- **Documentation**: version history, explainability, model card and baseline rules")
+    st.caption("- **Overview**: headline performance against the baseline rules at the selected budget, with the main "
+               "risk drivers, version history and open exceptions\n"
+               "- **Insights**: out-of-time ranking quality, calibration and stability, the evidence behind the alert "
+               "threshold, the validation test register and monitoring checks\n"
+               "- **Alerts**: a sample alert queue; for each alert, the red flags that triggered it (grounds for "
+               "suspicion) and its SHAP score breakdown\n"
+               "- **Documentation**: the version history with the criteria and outcome of every change, global "
+               "explainability, the model card and the baseline rule definitions")
     st.divider()
     budget = st.select_slider("Alert budget / day", options=BUDGETS, key="budget",
                               help="All figures on every tab update with this setting.")
