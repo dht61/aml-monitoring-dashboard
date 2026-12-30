@@ -150,7 +150,7 @@ LIVE_VERSION = str(LIVE.version) if LIVE is not None else (str(ADOPTED.version) 
 if steps is not None:
     # every candidate (a scheduled retrain or a model change) is either promoted to live or not; if not, the live model stays
     steps["outcome"] = np.select([steps.kind == "Launch", steps.decision == "Adopted"], ["Launched", "Promoted"], "Not promoted")
-KIND = {"Launch": ("star", "Launch"), "Data refresh": ("circle", "New data"), "Model change": ("diamond", "Model change")}
+KIND = {"Launch": ("star", "Launch"), "Data refresh": ("circle", "Retrain"), "Model change": ("diamond", "Model change")}
 
 
 # ---------- formatting ----------
@@ -558,8 +558,8 @@ def introduction() -> None:
             f"- **Baseline**: {len(rules)} rules representative of current monitoring, thresholds tuned on the training days\n"
             "- **Alert threshold**: set on the validation days to produce the daily alert budget, then applied unchanged\n"
             "- **Explainability**: SHAP attributions and plain-language red flags for every alert\n"
-            "- **Versioning**: after launch, each test day brings a scheduled retrain and one model change; a candidate "
-            "is promoted only if it meets fixed criteria, otherwise the live model is retained")
+            "- **Versioning**: after launch, each test day brings a scheduled retrain, which always goes live with its changes "
+            "documented, and one model change, promoted only if it meets fixed criteria")
     with panel(b, "Key results", f"Test days · {DEFAULT_BUDGET} alerts a day"):
         lines = [f"- **Detection**: {pct(kpis.model_recall)} of laundering, against {pct(kpis.rules_recall)} for the rules",
                  f"- **Precision**: {pct(kpis.model_precision)} of alerts are laundering, against {pct(kpis.rules_precision)}"]
@@ -570,8 +570,10 @@ def introduction() -> None:
             after = steps[steps.kind != "Launch"]
             diff = vdays[vdays.live_version != "v1.0"]
             better = int((diff.live_pr_auc > diff.frozen_pr_auc).sum())
-            lines.append(f"- **Versioning**: {int((after.outcome == 'Promoted').sum())} of {len(after)} candidates promoted; the "
-                         f"updated model outperformed v1.0 left unchanged on {better} of {len(diff)} days")
+            rt, mc = after[after.kind == "Data refresh"], after[after.kind == "Model change"]
+            lines.append(f"- **Versioning**: {int((rt.outcome == 'Promoted').sum())} of {len(rt)} scheduled retrains and "
+                         f"{int((mc.outcome == 'Promoted').sum())} of {len(mc)} model changes promoted; the updated model "
+                         f"outperformed v1.0 left unchanged on {better} of {len(diff)} days")
         st.markdown("\n".join(lines))
 
     if steps is not None:
@@ -588,8 +590,9 @@ def introduction() -> None:
                              f"{what}: {r.version} not promoted; {r.compared_with} retained")
             lines.append(f"- **{day(d, False)}**\n" + "\n".join(f"  - {t}" for t in items))
         with panel(st.container(), "Version history",
-                   "Each test day the live model is retrained on the latest four days and one model change is tested. A "
-                   "candidate is promoted only if it meets the promotion criteria; otherwise the live model is retained.",
+                   "Each test day the live model is retrained on the latest four days and the retrain goes live, with what it "
+                   "changed recorded. One model change is then tested and promoted only if it meets fixed criteria; otherwise "
+                   "the live model is retained.",
                    ("Documentation", "intro_versions")):
             st.markdown("\n".join(lines + [f"- **Live**: {LIVE_VERSION}"]))
 
@@ -760,9 +763,9 @@ def documentation() -> None:
             dict(label="Launch tests passed", value=f"{int(ADOPTED.tests_passed)}/{int(ADOPTED.tests_total)}",
                  help="Full validation of v1.0 before launch."),
         ])
-    section("Versions", "Launch, then each new day: the live recipe retrained on the newest 4 days (new data), then one change to "
-                        "the recipe on the same days (model change). Each is judged on that day against the model live at that "
-                        "point, and the live model scores the next day.")
+    section("Versions", "Launch, then each new day: a scheduled retrain of the live recipe on the newest 4 days, which always goes "
+                        "live with what it changed recorded, then one change to the recipe on the same days, promoted only if it "
+                        "meets its criteria against the live model. The live model scores the next day.")
     versions()
     section("Explainability", "Exact SHAP values: each feature's push on the score, in log-odds. They add up to the score.")
     explain_charts()
@@ -902,11 +905,11 @@ def versions() -> None:
         return
     story_strip()
     a, b, c3 = st.columns(3)
-    with panel(a, "Rule 1: PR-AUC on the new day", "Must not fall below the dash, the model it has to beat (changes have "
-               "their own allowance) · ● new data ◆ model change · blue = promoted"):
+    with panel(a, "Rule 1: PR-AUC on the new day", "A model change must clear the dash, the live model, within its own allowance · "
+               "retrains always go live (dash = the model they replace) · ● retrain ◆ model change · blue = promoted"):
         show(progression_chart("pr_auc", 280), "ver_auc")
-    with panel(b, "Rule 2: feature drift", "Largest feature PSI, the day vs the model's training days · must not end up above "
-               "the dash, or must stay under the breach line"):
+    with panel(b, "Rule 2: feature drift", "Largest feature PSI, the day vs the model's training days · a model change must not "
+               "end above the dash, or must stay under the breach line"):
         show(progression_chart("psi", 280), "ver_psi")
     with panel(c3, "Did it pay off?", "Each test day: the model live that morning vs v1.0 never changed"):
         if vdays is None:
@@ -951,7 +954,7 @@ def versions() -> None:
                 f"<div class='n'>{escape(ver)} · {escape(rr['kind'])} · <span style='color:{colour}'>{escape(rr['outcome'])}</span></div>"
                 f"<div class='note'><b>Change</b> {escape(rr['change'])}<br><b>Why</b> {escape(rr['reason'])}"
                 f"<br><b>Trained on</b> {escape(period(rr['trained_on']))}"
-                f"<br><b>Decision</b> {escape(rr['decision_note'])}</div></div>", unsafe_allow_html=True)
+                f"<br><b>Outcome</b> {escape(rr['decision_note'])}</div></div>", unsafe_allow_html=True)
             pv = by_v.loc[rr["compared_with"]] if pd.notna(rr["compared_with"]) else None
             changes = []
             if pv is None:
@@ -973,6 +976,12 @@ def versions() -> None:
                     changes.append(("Added", ", ".join(FEATURE_NAMES.get(f, f) for f in sorted(f1 - f0))))
                 if f0 - f1:
                     changes.append(("Removed", ", ".join(FEATURE_NAMES.get(f, f) for f in sorted(f0 - f1))))
+                if pd.notna(rr["live_pr_auc"]):
+                    changes.append(("Performance", f"PR-AUC on {day(rr['date'], False)} {rr['live_pr_auc']:.3f} → {rr['pr_auc']:.3f}"))
+                if pd.notna(rr["psi"]):
+                    changes.append(("Drift", f"max feature PSI {rr['live_psi']:.2f} → {rr['psi']:.2f}"))
+                sh = rr.get("shifts")
+                changes += [("Importance", x_) for x_ in (sh if isinstance(sh, list) else [])]
             if changes:
                 st.markdown("**What changed**" + (f" vs {rr['compared_with']}" if pv is not None else ""))
                 st.markdown("<ul class='fc-grounds'>" + "".join(
@@ -998,6 +1007,20 @@ def versions() -> None:
                 fig.update_yaxes(autorange="reversed", showgrid=False)
                 fig.update_xaxes(range=[0, d.valid_pr_auc.max() * 1.3], showticklabels=False)
                 show(style(fig, 230, legend=False), f"ver_search_{ver}")
+            imp, ref = rr.get("importance"), rr.get("live_importance")
+            if isinstance(imp, list) and isinstance(ref, list) and imp:
+                cur, old = dict(map(tuple, imp)), dict(map(tuple, ref))
+                feats = [f for f, _ in imp[:8]]
+                lab = [FEATURE_NAMES.get(f, f) for f in feats]
+                st.markdown(f"**Feature importance** vs {rr['compared_with']} (mean absolute contribution, {day(rr['date'], False)})")
+                fig = go.Figure()
+                fig.add_bar(y=lab, x=[old.get(f, 0.0) for f in feats], orientation="h", name=str(rr["compared_with"]),
+                            marker_color=RULES, hovertemplate="%{y}: %{x:.3f}<extra></extra>")
+                fig.add_bar(y=lab, x=[cur[f] for f in feats], orientation="h", name=ver, marker_color=MODEL,
+                            hovertemplate="%{y}: %{x:.3f}<extra></extra>")
+                fig.update_layout(barmode="group")
+                fig.update_yaxes(autorange="reversed", showgrid=False)
+                show(style(fig, 280), f"ver_imp_{ver}")
             rid = str(rr["report"])
             path = REPORTS / f"{rid}.md"
             if path.exists():

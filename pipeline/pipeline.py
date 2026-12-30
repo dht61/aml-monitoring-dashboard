@@ -632,10 +632,11 @@ class GBoost:
 
 # ----------------------------------------------------------------------------- version timeline
 # One progression from the launch version. Each test day, once its labels are in:
-#   1. data refresh: the live recipe, retrained on the 4 days before that day;
-#   2. model change: the next change in CHANGES, on top of the live recipe, trained on the same 4 days.
-# Each is judged on that day, which neither has trained on, against the model live at that point; the live model
-# then scores the next day. The graph (PageRank) uses every day before the day judged.
+#   1. scheduled retrain: the live recipe on the 4 days before that day. Data is assumed clean, so it always goes live;
+#      what it changed (performance and drift on the day, feature importance) is recorded against the model it replaces;
+#   2. model change: the next change in CHANGES, on top of the live recipe, trained on the same 4 days, judged on that
+#      day against the live model and promoted only if it meets its criteria.
+# The live model then scores the next day. The graph (PageRank) uses every day before the day judged.
 if LIVE:
     WINDOW_DAYS, PSI_LIMIT = 4, 0.25
     budget = int(json.load(open(RESULTS / "dashboard" / "kpis.json"))["rows"][0]["default_budget_per_day"])
@@ -679,6 +680,24 @@ if LIVE:
         return dict(pr_auc=average_precision_score(yy, s_), caught=int(yy[np.argsort(-s_, kind="stable")[:budget]].sum()),
                     psi=worst[0], psi_feature=worst[1])
 
+    def importance(m, d):
+        """Mean |contribution| of each feature on a fixed sample of day d, largest first."""
+        idx = np.flatnonzero(dates == d)
+        idx = np.sort(np.random.default_rng(SEED).choice(idx, min(5000, len(idx)), replace=False))
+        sv, _ = m.contrib(idx)
+        v = np.abs(sv).mean(axis=0)
+        return [[m.cols[j], float(v[j])] for j in np.argsort(-v, kind="stable")]
+
+    def shifts(imp, ref, n=4):
+        """The largest rank moves among each model's top 10, plus features added or removed."""
+        r1 = {f: i + 1 for i, (f, _) in enumerate(imp)}
+        r0 = {f: i + 1 for i, (f, _) in enumerate(ref)}
+        top = [f for f in r1 if r1[f] <= 10 or r0.get(f, 99) <= 10]
+        moved = sorted((f for f in top if f in r0 and r0[f] != r1[f]), key=lambda f: -abs(r0[f] - r1[f]))[:n]
+        out = [f"{LABEL[f]} #{r0[f]} to #{r1[f]}" for f in moved]
+        out += [f"{LABEL[f]} new at #{r1[f]}" for f in top if f not in r0][:2]
+        return out
+
     live, frozen, live_ver = launch, launch, "v1.0"
     tries = {}   # refresh attempts per recipe, so names never repeat
     live_rc = dict(name="v1.0", model="gboost", window=None, params=LIVE["params"], trees=int(LIVE["trees"]),
@@ -692,14 +711,21 @@ if LIVE:
               "model": "Gradient boosting", "params": live_rc["params"], "trees": live_rc["trees"], "features": len(FEATURES),
               "feature_list": FEATURES, "search": None, "model_sha": LIVE["model_sha"], "report": LIVE["run_id"]}]
 
-    def judge(kind, version, rc, m, d, a, change, why, gain, search=None):
-        """Candidate vs the live model on day d; logs the step; True if adopted."""
+    def judge(kind, version, rc, m, d, a, a_imp, change, why, gain=None, search=None):
+        """Candidate vs the live model on day d; logs the step. gain None = scheduled retrain, always promoted."""
         c = day_stats(m, d)
-        ok1, ok2 = c["pr_auc"] >= a["pr_auc"] + gain, c["psi"] <= max(a["psi"], PSI_LIMIT)
-        decision = "Adopted" if ok1 and ok2 else "Rejected"
-        rule = "must not be lower" if gain == 0 else f"needs +{gain:g}" if gain > 0 else f"may fall {-gain:g}"
-        note = (f"PR-AUC on {d} {c['pr_auc']:.3f} vs {a['pr_auc']:.3f} for {live_ver} ({rule}): {'ok' if ok1 else 'not enough'}. "
-                f"Max feature PSI {c['psi']:.2f} vs {a['psi']:.2f}: {'ok' if ok2 else 'worse'}.")
+        imp = importance(m, d)
+        moved = shifts(imp, a_imp)
+        if gain is None:
+            decision, rule = "Adopted", "scheduled retrain"
+            note = (f"Scheduled retrain, promoted. On {d}: PR-AUC {c['pr_auc']:.3f} vs {a['pr_auc']:.3f} for {live_ver}; "
+                    f"max feature PSI {c['psi']:.2f} vs {a['psi']:.2f}.")
+        else:
+            ok1, ok2 = c["pr_auc"] >= a["pr_auc"] + gain, c["psi"] <= max(a["psi"], PSI_LIMIT)
+            decision = "Adopted" if ok1 and ok2 else "Rejected"
+            rule = "must not be lower" if gain == 0 else f"needs +{gain:g}" if gain > 0 else f"may fall {-gain:g}"
+            note = (f"PR-AUC on {d} {c['pr_auc']:.3f} vs {a['pr_auc']:.3f} for {live_ver} ({rule}): {'ok' if ok1 else 'not enough'}. "
+                    f"Max feature PSI {c['psi']:.2f} vs {a['psi']:.2f}: {'ok' if ok2 else 'worse'}.")
         mp = OUT / f"model_{version}.pkl"
         mp.write_bytes(m.dump())
         steps.append({"step": len(steps), "date": d, "kind": kind, "version": version, "change": change, "reason": why,
@@ -708,13 +734,15 @@ if LIVE:
                       "psi": c["psi"], "psi_name": c["psi_feature"], "live_psi": a["psi"], "live_psi_name": a["psi_feature"],
                       "rule": rule, "decision": decision, "decision_note": note, "model": m.name, "params": rc["params"],
                       "trees": rc["trees"], "features": len(m.cols), "feature_list": m.cols, "search": search,
+                      "importance": imp, "live_importance": a_imp, "shifts": moved,
                       "model_sha": sha256_file(mp)[:16], "report": RUN_ID})
-        log("step", version, kind, decision, note)
-        return decision == "Adopted", c
+        log("step", version, kind, decision, note, "importance shifts:", moved)
+        return decision == "Adopted", c, imp
 
     todo, day_rows = list(CHANGES), []
     for d in test_days:
         a = day_stats(live, d)   # the morning: the live model scores the day
+        a_imp = importance(live, d)
         b = a if frozen is live else day_stats(frozen, d)
         day_rows.append({"date": d, "live_version": live_ver, "transactions": int((dates == d).sum()),
                          "laundering": int(y[dates == d].sum()), "budget": budget,
@@ -724,17 +752,16 @@ if LIVE:
         tdays = days[k - WINDOW_DAYS:k]
         rows = np.isin(dates, tdays)
         set_graph(dates < d)
-        # 1. data refresh: same recipe, newer days
+        # 1. scheduled retrain: same recipe, newer days; always promoted
         tries[live_rc["name"]] = tries.get(live_rc["name"], 0) + 1
         ver = f"{live_rc['name']}.{tries[live_rc['name']]}"
         rc = dict(live_rc, trained_on=f"{tdays[0]} to {tdays[-1]}")
-        trigger = (f"Drift breach: {a['psi_feature']} PSI {a['psi']:.2f} for {live_ver} on {d}" if a["psi"] >= PSI_LIMIT
-                   else "Scheduled: a new day of labels")
+        why = f"Scheduled daily retrain on the latest {WINDOW_DAYS} days."
+        if a["psi"] >= PSI_LIMIT:
+            why += f" The live model's drift was at breach ({a['psi_feature']} PSI {a['psi']:.2f})."
         m = fit(rc, rows)
-        ok, c = judge("Data refresh", ver, rc, m, d, a, f"Retrained on {tdays[0]} to {tdays[-1]}", trigger, 0.0)
-        if ok:
-            live, live_rc, live_ver, a = m, rc, ver, c
-        del m
+        _, c, imp = judge("Data refresh", ver, rc, m, d, a, a_imp, f"Retrained on {tdays[0]} to {tdays[-1]}", why)
+        live, live_rc, live_ver, a, a_imp = m, rc, ver, c, imp
         # 2. model change: the next one on the list, on top of the live recipe, same days
         if not todo:
             continue
@@ -753,26 +780,30 @@ if LIVE:
         elif ver == "v1.3":
             rc.update(model="logreg", params=None, trees=None)
         m = fit(rc, rows)
-        ok, c = judge("Model change", ver, rc, m, d, a, change, why, gain, search)
+        ok, c, imp = judge("Model change", ver, rc, m, d, a, a_imp, change, why, gain, search)
         if ok:
-            live, live_rc, live_ver, a = m, rc, ver, c
+            live, live_rc, live_ver, a, a_imp = m, rc, ver, c, imp
         del m
 
-    write_dataset("versions", steps, "Every version in order: the launch, then each test day a data refresh and one model change, "
-                  "each judged on that day against the model live at that point.")
+    write_dataset("versions", steps, "Every version in order: the launch, then each test day a scheduled retrain (always promoted, "
+                  "with what it changed) and one model change, judged on that day against the live model. Importance: mean "
+                  "|contribution| per feature on a fixed sample of the day, for the candidate and the model it replaces.")
     write_dataset("version_days", day_rows, f"Each test day scored by the model live that morning, and by v1.0 never changed: "
                   f"PR-AUC, laundering caught in the day's top {budget}, largest feature PSI (the day vs the model's training days).")
     L = [f"# Version timeline: {RUN_ID}", "",
          f"- Starts from the launch version v1.0 ({LIVE['run_id']}, model {LIVE['model_sha']}), fully validated: see its report.",
-         f"- Each test day, once its labels are in: a data refresh (the live recipe retrained on the {WINDOW_DAYS} days before it), "
-         "then one model change trained on the same days. Each is judged on that day against the model live at that point. "
-         "The live model then scores the next day.",
-         "- Rule 1: PR-AUC on the day must not fall below the live model's (refresh), or must meet the change's own allowance.",
-         f"- Rule 2: the largest feature PSI (the day vs the model's own training days) must be no worse than the live model's, or under {PSI_LIMIT}.",
+         f"- Each test day, once its labels are in: a scheduled retrain (the live recipe on the {WINDOW_DAYS} days before it). "
+         "Data is assumed clean, so it always goes live; what it changed is recorded. Then one model change, trained on the "
+         "same days and judged on that day against the live model. The live model then scores the next day.",
+         "- Model changes, rule 1: PR-AUC on the day must meet the change's own allowance against the live model.",
+         f"- Model changes, rule 2: the largest feature PSI (the day vs the model's own training days) must be no worse than the live model's, or under {PSI_LIMIT}.",
          f"- Generated {GENERATED}. Code {CODE_SHA[:16]}, data {DATA_SHA[:16]}.", "", "## Steps", ""]
+    OUTCOME = {"Adopted": "Promoted", "Rejected": "Not promoted"}
     for r in steps[1:]:
-        L.append(f"- {r['date']} · {r['kind']} · {r['version']}: {r['change']}. Why: {r['reason']}. Trained on {r['trained_on']}. "
-                 f"**{r['decision']}**. {r['decision_note']} Model {r['model_sha']}.")
+        L.append(f"- {r['date']} · {r['kind']} · {r['version']}: {r['change']}. Why: {r['reason']} Trained on {r['trained_on']}. "
+                 f"**{OUTCOME[r['decision']]}**. {r['decision_note']} Model {r['model_sha']}.")
+        if r["shifts"]:
+            L.append(f"  - Importance vs {r['compared_with']}: " + "; ".join(r["shifts"]) + ".")
         if r["search"]:
             L += [f"  - {'CHOSEN ' if g['chosen'] else ''}learning_rate {g['learning_rate']:g}, max_leaf_nodes {g['max_leaf_nodes']}, "
                   f"min_samples_leaf {g['min_samples_leaf']}, {g['trees']} trees: {g['valid_pr_auc']:.3f}" for g in r["search"]]
@@ -781,9 +812,9 @@ if LIVE:
           f"max PSI {r['live_psi']:.2f}; v1.0 never changed PR-AUC {r['frozen_pr_auc']:.3f}, caught {r['frozen_caught']}, "
           f"max PSI {r['frozen_psi']:.2f}." for r in day_rows]
     L += ["", f"- Live at the end: {live_ver}.", "", "## Limits", "",
-          "- Each decision rests on one day (about 500 laundering transfers): this shows the process, not that it is stable.",
-          "- Labels are assumed to arrive before the next step. In a bank, investigation outcomes take weeks.",
-          "- Here a model change gets the same two checks as a refresh. In a bank it would get the full validation that v1.0 had "
+          "- Each model-change decision rests on one day (about 500 laundering transfers): this shows the process, not that it is stable.",
+          "- Labels are assumed to arrive, clean, before the next step. In a bank, investigation outcomes take weeks.",
+          "- Here a model change is judged by two checks on one day. In a bank it would get the full validation that v1.0 had "
           "before going live."]
     report = "\n".join(L) + "\n"
     (OUT / "report.md").write_text(report)

@@ -40,16 +40,17 @@ versions, baseline).
 `pipeline/pipeline.py --timeline` then plays the three test days forward as one story. Each step changes one thing:
 
 - The model live that morning scores the day.
-- New data: once the day's labels are in, the live recipe is retrained on the 4 days before it (v1.0.1, ...).
-- Model change: the next change on the list is tried on top of the live recipe, trained on the same 4 days:
+- Scheduled retrain: once the day's labels are in, the live recipe is retrained on the 4 days before it (v1.0.1, ...).
+  Data is assumed clean, so it always goes live. What it changed is recorded: performance and drift on the day, and
+  feature importance, against the model it replaces.
+- Model change: the next change on the list is tried on top of the live recipe, trained on the same 4 days, and
+  judged on that day against the live model. Promoted only if it meets its allowance and its largest feature PSI is
+  no worse:
   - v1.1 (features): "so far" counts replaced by 72-hour windows. It may fall 0.01.
   - v1.2 (parameters): a small grid. Each setting is scored on the last training day, and it must gain 0.005.
   - v1.3 (model): logistic regression. Simpler, so it may fall 0.01.
-- Each candidate is judged on that day, which it never trained on, against the model live at that point. A
-  refresh must not score lower; a change must meet its allowance. In both cases the largest feature PSI must not
-  get worse.
-- Every step is logged with its training days, the model it was judged against, both rules' numbers and the
-  decision. A timeline report is written.
+- Every step is logged with its training days, the model it was compared with, both rules' numbers, the importance
+  shifts and the outcome. A timeline report is written.
 
 ## Results
 

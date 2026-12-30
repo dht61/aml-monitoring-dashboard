@@ -38,19 +38,21 @@ Monitoring is grouped the way model-risk tools group it: discrimination (how wel
 the scores mean what they say) and stability (whether inputs and outputs shift). Versions are shown the way
 champion/challenger tools show them: the live model, the challengers, and the rule for promoting one.
 
-A model changes in two ways, and the versions are shown as one story that mixes both, in the order they happened. Each
-change produces a candidate, which is promoted to live or not:
+A model changes in two ways, and the versions are shown as one story that mixes both, in the order they happened:
 
-- **New data (data refresh):** the recipe stays the same and the training days move forward.
+- **Scheduled retrain:** the recipe stays the same and the training days move forward. Data reaching the model is
+  assumed clean, so a retrain always goes live. What is recorded is what it changed against the model it replaces:
+  the training days, performance and drift on the day, and feature importance.
 - **Model change:** the training days stay the same and one thing in the recipe changes (features, settings or
-  model type).
+  model type). It is a challenger: promoted only if it meets its criteria against the live model, otherwise the
+  live model is retained.
 - Each step changes exactly one of the two. So when a version wins or loses, it is clear which change did it.
 - The story starts at launch (v1.0, fully validated). Then each test day plays out:
   - The model live that morning scores the day.
-  - Once the day's labels are in, the live recipe is retrained on the 4 days before it. That is the new-data step.
-  - Then the next change on the list is tried on the same 4 days. That is the model-change step.
-  - Each candidate is judged on that day, which it never trained on, against the model live at that point. The
-    live model then scores the next day.
+  - Once the day's labels are in, the live recipe is retrained on the 4 days before it and goes live.
+  - Then the next change on the list is tried on the same 4 days and judged on that day, which it never trained
+    on, against the live model.
+  - The live model then scores the next day.
 
 ## Shared elements
 
@@ -85,8 +87,8 @@ of the case is. No headline numbers: it introduces the other tabs rather than re
   open findings, and the outcome of the version timeline.
 - **Version history:** each day's scheduled retrain and model change with its outcome, generated from the version
   log, ending with the live version.
-  - Promoted or not promoted, never adopted or rejected: a retrain always runs, and what is decided is whether
-    the candidate replaces the live model. If it does not, the live model is retained.
+  - Promoted or not promoted, never adopted or rejected. Retrains always go live (data is assumed clean); a model
+    change replaces the live model only if it meets its criteria, otherwise the live model is retained.
 - **Tab cards:** one card per tab with what it holds and an Open button.
   - Why: a reader new to the dashboard knows where to look before opening anything.
 
@@ -194,15 +196,15 @@ Control first (the version story), then explanation, then the model itself and t
 - **The story:** one card per version, in order. Each card shows the day, whether it was new data or a model
   change, what changed, PR-AUC against the model it had to beat, and the outcome.
   - Why: the whole history at a glance, read left to right.
-- **Rule 1, PR-AUC on the new day:** each candidate (blue if promoted, grey if not) against a dash for the model it
-  had to beat. Circles are new data, diamonds are model changes. Shading groups each day.
-  - The rule:
-    - A refresh must not score lower than the live model.
-    - A model change has its own allowance. The 72-hour windows and logistic regression may fall by up to 0.01,
+- **Rule 1, PR-AUC on the new day:** each candidate (blue if promoted, grey if not) against a dash for the live
+  model. Circles are retrains, diamonds are model changes. Shading groups each day.
+  - The rule applies to model changes only. Retrains always go live; for them the dash is the model they replace,
+    shown for reference.
+    - Each model change has its own allowance. The 72-hour windows and logistic regression may fall by up to 0.01,
       because they buy stability or simplicity. The parameter search must gain 0.005.
   - Why: the rule is fixed in advance, and each candidate is judged on a day it never saw.
-- **Rule 2, feature drift:** the largest feature PSI, the day against the model's own training days. A candidate
-  must not drift more than the model it replaces (or must stay under the 0.25 breach line).
+- **Rule 2, feature drift:** the largest feature PSI, the day against the model's own training days. A model change
+  must not drift more than the live model (or must stay under the 0.25 breach line). For retrains it is recorded.
   - Why: a more accurate model that drifts more would break sooner.
 - **Did it pay off?:** each test day, the model live that morning against v1.0 never changed. The hover shows
   laundering caught in the day's top 300.
@@ -212,7 +214,9 @@ Control first (the version story), then explanation, then the model itself and t
   - Why: the audit trail in one place.
 - **Version detail:** for the selected version:
   - The change, the reason, the training days, and the decision written out.
-  - What changed against the model it was judged against: data, model, parameters, trees, features.
+  - What changed against the model it was compared with: data, model, parameters, trees, features, performance and
+    drift on the day, and the largest moves in feature importance.
+  - Feature importance of the two models side by side (mean absolute contribution on the day).
   - For the launch, its 10 tests.
   - For the parameter search, each setting's score.
   - The report, to read or download: the launch validation report, or the timeline report.
