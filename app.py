@@ -361,8 +361,8 @@ with st.sidebar:
     st.caption("A transaction-monitoring model for anti-money laundering, built on synthetic bank transfers.")
     st.markdown("**Objective**")
     st.caption("Rank each day's transfers so investigators review the most likely laundering first, within a fixed "
-               "daily alert budget. Demonstrates a model that outperforms baseline rules, is validated, explains "
-               "each alert and is version-controlled.")
+               "daily alert budget. The dashboard sets out performance against a rules baseline, out-of-time "
+               "validation, alert-level explainability, and version control with documented decisions.")
     st.markdown("**Tabs**")
     st.caption("- **Overview**: headline results and exceptions\n"
                "- **Insights**: discrimination, calibration, stability and the threshold decision\n"
