@@ -840,7 +840,7 @@ def findings() -> list[list]:
             other_txt = ("not detected" if other.caught.sum() == 0
                          else f"detected at {other.caught.sum() / other.laundering.sum():.0%}")
             out.append(["Features", f"Payment format dominates: {a_.laundering / pf.laundering.sum():.0%} of test laundering is ACH, "
-                        f"a quirk of the simulator, and {a_.alerts / max(pf.alerts.sum(), 1):.0%} of alerts at {DEFAULT_BUDGET} a "
+                        f"a quirk of the simulator, and {pct(a_.alerts / max(pf.alerts.sum(), 1))} of alerts at {DEFAULT_BUDGET} a "
                         f"day are ACH. Laundering in other formats ({int(other.laundering.sum())} transfers) is {other_txt}.",
                         f"Accepted for this dataset (without payment format, PR-AUC moves from {keep}). On real data the "
                         "dependence would be challenged before approval and detection reported by payment format.",

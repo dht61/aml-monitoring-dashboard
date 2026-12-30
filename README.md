@@ -82,6 +82,14 @@ against the live model:
   v1.0 left unchanged. In the top 300 a day that is 221 vs 197 and 209 vs 190 laundering transfers caught.
 - Every model rebuilds bit for bit: the same seed and data give the same model fingerprints on each run.
 
+The live record (what the result tabs show): each test day scored by the model live that morning (v1.0, v1.0.1,
+v1.0.2), with each model's cut-off set on the days it was last assessed on. At 300 alerts a day:
+
+- 288 alerts a day (318, 272, 274), 43% of laundering detected (649 of 1,495), 75% of alerts are laundering.
+- PR-AUC 0.528, against 0.493 for v1.0 left unchanged.
+- Baseline rules as at launch: 688 alerts a day, 2.5% detected.
+- Current model v1.0.3, top drivers: payment format, sender PageRank, sender's distinct payees, amount.
+
 v1.0 at 300 alerts a day, the budget picked on validation:
 
 - Model: 297 alerts a day on test, 41% of laundering caught, 69% of alerts are laundering. PR-AUC 0.493.
