@@ -156,27 +156,30 @@ Every card has a Details link to the page that explains it.
 
 ## Data
 
-What comes in and how it becomes model inputs.
+What comes in and how it becomes model inputs. Drift first, because it is what changes from day to day; the static
+description of the dataset last.
 
 - **Transfers, Laundering rate, Features, Data checks:** the size of the data, its laundering rate, the number of
   engineered features, and the data-quality result.
-- **Dataset:** transfers and laundering rate by day (colour = role in the split), and on the test days the payment
-  format mix (share of transfers against share of laundering) and laundering by pattern.
-  - Why: every result depends on the population; the format mix shows the ACH concentration behind the payment-format
-    findings.
-- **Feature engineering:** the pipeline in six steps (ledger, preparation, account histories, time windows, network,
-  features) and a catalogue of every feature of the current model: group, definition, window, ledger fields, rank and
-  importance.
-  - Why: a reviewer can see what each input means and where it comes from, and that each uses only earlier data.
 - **Distributions and drift:**
   - Feature drift by day: PSI of every numeric feature against the training days of the model live that day, banded
-    stable, watch and breach.
-  - Largest drift, retrained against unchanged: the evidence for daily retraining (moved here from Insights).
-  - Why the running counts drift: counts "so far" grow by construction; windowed counts do not.
-  - Feature distribution: for a chosen feature and day, the share of transfers in each reference decile against the
-    reference; PSI is the sum of the bin contributions.
+    stable, watch and breach. Read across a row to see whether a feature's drift persists or retraining fixes it; read
+    down a column to see how many features drift on a day.
+  - Largest drift, retrained against unchanged: the evidence for daily retraining.
+  - Drift by construction: the largest PSI among history-dependent features (running counts and anything built on
+    first payments between accounts) against pure 1-hour and 24-hour counts. The first grow as history accumulates;
+    the second do not, so most of the drift is structural rather than a change in behaviour.
+  - Feature distribution: for a chosen feature and day, the share of transfers in each reference decile (10% each on
+    the reference) against the reference; PSI is the sum of the bin contributions.
   - Score distribution: each day's scores against the days the live model's cut-off was set on, with the cut-off.
   - Why: a PSI number says that something moved; the distributions show what moved and how.
+- **Feature engineering:** a flow from ledger fields to engineering step (this transfer, USD conversion, time
+  windows, running history, first payments between accounts, network graph) to feature group, with each flow's width
+  the share of the current model's importance. A collapsible catalogue lists every feature with its step, definition,
+  window, ledger fields, rank and importance.
+  - Why: shows which engineering steps carry the signal, and what each input means and where it comes from.
+- **Dataset:** four compact cards: transfers and laundering rate by day, and on the test days the payment format mix
+  and laundering by pattern.
 - **Data quality:** every check run on the ledger before modelling, with its result.
 
 ## Insights

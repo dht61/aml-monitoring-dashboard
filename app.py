@@ -952,6 +952,67 @@ FEATURE_DOC = {  # definition, window, ledger fields
                    "Network before the day judged", "Sender, receiver"),
 }
 ROLE_COLORS = {"Burn-in": "#c3c2b7", "Train": "#6250d6", "Validation": "#eb6834", "Test": MODEL}
+STEP_DIRECT, STEP_USD, STEP_WIN = "This transfer", "USD conversion", "Time windows (1 h, 24 h)"
+STEP_HIST, STEP_PAIR, STEP_NET = "Running history (so far)", "First payments between accounts", "Network graph (PageRank)"
+FE_MAP = {  # feature: (engineering step, ledger fields)
+    "log_amount_usd": (STEP_USD, ["Amount", "Currency"]), "fmt": (STEP_DIRECT, ["Payment format"]),
+    "cur_paid": (STEP_DIRECT, ["Currency"]), "cur_recv": (STEP_DIRECT, ["Currency"]), "cross_currency": (STEP_DIRECT, ["Currency"]),
+    "same_bank": (STEP_DIRECT, ["Bank"]), "self_transfer": (STEP_DIRECT, ["Sender", "Receiver"]), "hour": (STEP_DIRECT, ["Timestamp"]),
+    "s_out_1h": (STEP_WIN, ["Sender", "Timestamp"]), "s_out_24h": (STEP_WIN, ["Sender", "Timestamp"]),
+    "s_in_24h": (STEP_WIN, ["Sender", "Timestamp"]), "r_in_1h": (STEP_WIN, ["Receiver", "Timestamp"]),
+    "r_in_24h": (STEP_WIN, ["Receiver", "Timestamp"]), "r_out_24h": (STEP_WIN, ["Receiver", "Timestamp"]),
+    "s_sum_out_24h_log": (STEP_WIN, ["Sender", "Amount", "Timestamp"]), "r_sum_in_24h_log": (STEP_WIN, ["Receiver", "Amount", "Timestamp"]),
+    "s_out_sofar": (STEP_HIST, ["Sender", "Timestamp"]), "s_in_sofar": (STEP_HIST, ["Sender", "Timestamp"]),
+    "r_in_sofar": (STEP_HIST, ["Receiver", "Timestamp"]), "r_out_sofar": (STEP_HIST, ["Receiver", "Timestamp"]),
+    "s_secs_since_prev_out": (STEP_HIST, ["Sender", "Timestamp"]), "r_secs_since_prev_in": (STEP_HIST, ["Receiver", "Timestamp"]),
+    "s_secs_since_prev_in": (STEP_HIST, ["Sender", "Timestamp"]), "s_amt_vs_usual": (STEP_HIST, ["Sender", "Amount"]),
+    "s_pass_ratio": (STEP_HIST, ["Sender", "Timestamp"]), "r_pass_ratio": (STEP_HIST, ["Receiver", "Timestamp"]),
+    "first_pair": (STEP_PAIR, ["Sender", "Receiver"]), "s_distinct_payees": (STEP_PAIR, ["Sender", "Receiver"]),
+    "r_distinct_payers": (STEP_PAIR, ["Sender", "Receiver"]), "s_new_payees_24h": (STEP_PAIR, ["Sender", "Receiver", "Timestamp"]),
+    "r_new_payers_24h": (STEP_PAIR, ["Sender", "Receiver", "Timestamp"]),
+    "s_pagerank": (STEP_NET, ["Sender", "Receiver"]), "r_pagerank": (STEP_NET, ["Sender", "Receiver"]),
+}
+# drift by construction: features that depend on how much history exists, against pure time-window counts
+HISTORY_DEPENDENT = {f for f, (st_, _) in FE_MAP.items() if st_ in (STEP_HIST, STEP_PAIR)}
+PURE_WINDOW = {f for f, (st_, _) in FE_MAP.items() if st_ == STEP_WIN}
+
+
+def fe_sankey(height: int) -> go.Figure:
+    """Ledger fields -> engineering step -> feature group; width = share of the current model's importance."""
+    imp = dict(zip(sg.feature, sg.mean_abs_shap))
+    grp = dict(zip(sg.feature, sg.group.replace({"Graph": "Network"})))
+    total = sum(imp.values()) or 1
+    fields = ["Timestamp", "Sender", "Receiver", "Amount", "Currency", "Payment format", "Bank"]
+    steps = [STEP_DIRECT, STEP_USD, STEP_WIN, STEP_HIST, STEP_PAIR, STEP_NET]
+    groups = ["Transaction", "Velocity", "Network"]
+    nodes = fields + steps + groups
+    idx = {n_: i_ for i_, n_ in enumerate(nodes)}
+    links = collections.defaultdict(lambda: [0.0, []])
+    for f, (step, flds) in FE_MAP.items():
+        if f not in imp:
+            continue
+        v = imp[f] / total
+        for fl in flds:
+            links[(fl, step)][0] += v / len(flds)
+            links[(fl, step)][1].append(FEATURE_NAMES.get(f, f))
+        links[(step, grp[f])][0] += v
+        links[(step, grp[f])][1].append(FEATURE_NAMES.get(f, f))
+    gcol = {"Transaction": GROUP_COLORS["Transaction"], "Velocity": GROUP_COLORS["Velocity"], "Network": GROUP_COLORS["Graph"]}
+    keys = list(links)
+    fig = go.Figure(go.Sankey(
+        arrangement="snap",
+        node=dict(label=[f"{n_} ({sum(v for (a_, b_), (v, _) in links.items() if b_ == n_ or (a_ == n_ and n_ in fields)):.0%})"
+                         if n_ in groups or n_ in fields else n_ for n_ in nodes],
+                  color=["#c3c2b7"] * len(fields) + [MODEL_PALE] * len(steps) + [gcol[g_] for g_ in groups],
+                  pad=14, thickness=14, line=dict(width=0)),
+        link=dict(source=[idx[a_] for a_, _ in keys], target=[idx[b_] for _, b_ in keys],
+                  value=[links[k_][0] for k_ in keys],
+                  color=["rgba(42,120,214,0.18)" if b_ in steps else "rgba(0,0,0,0.10)" for _, b_ in keys],
+                  customdata=[", ".join(dict.fromkeys(links[k_][1])) for k_ in keys],
+                  hovertemplate="%{source.label} → %{target.label}<br>%{value:.1%} of importance<br>%{customdata}<extra></extra>")))
+    fig.update_layout(height=height, margin=dict(l=0, r=0, t=10, b=10), font=dict(size=12),
+                      paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)")
+    return fig
 
 
 def volume_chart(height: int) -> go.Figure:
@@ -1071,46 +1132,12 @@ def data_tab() -> None:
         dict(label="Data checks", value=f"{n_pass} of {n_checked} pass", delta=f"{n_checked - n_pass} warnings", color="off",
              help="Checks run on the ledger before modelling."),
     ])
-    section("Dataset", "What comes in: transfers and laundering by day and split, and the mix on the test days.")
-    if days_ is not None:
-        a, b = st.columns(2)
-        with panel(a, "Transfers by day", "Colour = role in the split"):
-            show(volume_chart(280), "dt_volume")
-        with panel(b, "Laundering rate by day", "Share of each day's transfers labelled as laundering"):
-            show(rate_chart(280), "dt_rate")
-    a, b = st.columns(2)
-    with panel(a, "Payment format mix", "Test days · share of transfers against share of laundering"):
-        if seg is None:
-            pending()
-        else:
-            show(format_mix_chart(300), "dt_formats")
-    with panel(b, "Laundering by pattern", "Test days · laundering transfers by pattern in the patterns file"):
-        if typ is None:
-            pending()
-        else:
-            show(pattern_chart(300), "dt_patterns")
-
-    section("Feature engineering", "How each transfer becomes 33 model inputs. Every feature uses only transfers before it, "
-                                   "so nothing is learned from the future; the no-leakage validation test checks this.")
-    with st.container(border=True):
-        html = "<div class='a'>→</div>".join(
-            f"<div class='s'><div class='k'>{i + 1}</div><div class='n'>{escape(n)}</div><div class='t'>{escape(v)}</div></div>"
-            for i, (n, v) in enumerate(FE_STEPS))
-        st.markdown(f"<div class='fc-flow'>{html}</div>", unsafe_allow_html=True)
-    with panel(st.container(), "Feature catalogue", f"Every feature of the current model ({CURRENT}), in order of importance"):
-        cat = sg.sort_values("rank")
-        rows = [[FEATURE_NAMES.get(r.feature, r.label), r.group, *FEATURE_DOC.get(r.feature, ("", "", "")), f"#{r.rank}",
-                 f"{r.mean_abs_shap:.3f}"] for r in cat.itertuples()]
-        st.markdown(table_html(["Feature", "Group", "Definition", "Window", "Ledger fields", "Rank", "Importance"], rows,
-                               widths=[15, 9, 31, 15, 16, 6, 8]), unsafe_allow_html=True)
-
     section("Distributions and drift", "How the inputs and the scores shift from the days the live model learned from. PSI "
                                        "below 0.1 is stable, 0.1 to 0.25 is watch, above 0.25 is a breach.")
     a, b = st.columns([1.3, 1])
     with panel(a, "Feature drift by day", "PSI of every numeric feature against the training days of the model live that "
                                           "day · green = stable, amber = watch, red = breach"):
-        n_f = fdrift.label.nunique()
-        show(psi_heatmap(60 + 21 * n_f), "dt_psi")
+        show(psi_heatmap(60 + 21 * fdrift.label.nunique()), "dt_psi")
     with b:
         with panel(st.container(), "Largest drift: retrained against unchanged",
                    "Largest feature PSI each test day · live model retrained daily against v1.0 unchanged"):
@@ -1118,14 +1145,19 @@ def data_tab() -> None:
                 pending()
             else:
                 show(drift_chart(300), "dt_drift")
-        with panel(st.container(), "Why the running counts drift",
-                   "Counts 'so far' grow every day by construction, so their distribution moves right even when behaviour "
-                   "does not; 24-hour and 1-hour windows do not."):
-            so_far = fdrift[fdrift.feature.astype(str).str.endswith("sofar")].groupby("label").psi.max()
-            windows = fdrift[fdrift.feature.astype(str).str.contains("_24h|_1h")].groupby("label").psi.max()
-            st.markdown(f"- **Running counts ('so far')**: largest PSI {so_far.max():.2f} ({so_far.idxmax()})\n"
-                        f"- **24-hour and 1-hour windows**: largest PSI {windows.max():.2f} ({windows.idxmax()})"
-                        if len(so_far) and len(windows) else "—")
+        with panel(st.container(), "Drift by construction",
+                   "Features that depend on how much history exists grow as history accumulates, so they drift even when "
+                   "behaviour does not; pure 1-hour and 24-hour counts do not"):
+            hd = fdrift[fdrift.feature.isin(HISTORY_DEPENDENT)]
+            pw = fdrift[fdrift.feature.isin(PURE_WINDOW)]
+            if len(hd) and len(pw):
+                h_, w_ = hd.loc[hd.psi.idxmax()], pw.loc[pw.psi.idxmax()]
+                st.markdown(f"- **History-dependent** (running counts, first payments between accounts): largest PSI "
+                            f"**{h_.psi:.2f}**, {h_.label}, {day(h_.date)}\n"
+                            f"- **Pure time windows** (1-hour and 24-hour counts and values): largest PSI **{w_.psi:.2f}**, "
+                            f"{w_.label}, {day(w_.date)}")
+            else:
+                pending()
     a, b = st.columns(2)
     with panel(a, "Feature distribution", "Pick a feature and a day · grey = reference (the live model's training days), "
                                           "blue = the day · PSI is the sum of the bin contributions"):
@@ -1149,6 +1181,37 @@ def data_tab() -> None:
             dts = sorted(sbins.date.unique())
             dsel = st.selectbox("Day", dts, index=len(dts) - 1, key="dt_sday", format_func=day, label_visibility="collapsed")
             show(score_chart(dsel, 330), "dt_scores")
+
+    section("Feature engineering", "How each transfer becomes 33 model inputs. Every feature uses only transfers before it, "
+                                   "so nothing is learned from the future; the no-leakage validation test checks this.")
+    with panel(st.container(), "From ledger to features",
+               f"Ledger fields → engineering step → feature group · width = share of the current model's importance "
+               f"({CURRENT}) · hover a flow for its features"):
+        show(fe_sankey(420), "dt_sankey")
+    with st.expander(f"Feature catalogue: all {len(sg)} features, in order of importance"):
+        cat = sg.sort_values("rank")
+        rows = [[FEATURE_NAMES.get(r.feature, r.label), FE_MAP.get(r.feature, ("", []))[0], *FEATURE_DOC.get(r.feature, ("", "", "")),
+                 f"#{r.rank}", f"{r.mean_abs_shap:.3f}"] for r in cat.itertuples()]
+        st.markdown(table_html(["Feature", "Step", "Definition", "Window", "Ledger fields", "Rank", "Importance"], rows,
+                               widths=[14, 13, 28, 13, 16, 6, 10]), unsafe_allow_html=True)
+
+    section("Dataset", "What comes in: volume and laundering by day, and the mix on the test days.")
+    cols = st.columns(4)
+    if days_ is not None:
+        with panel(cols[0], "Transfers by day", "Colour = role in the split"):
+            show(style(volume_chart(190), 190, legend=False), "dt_volume")
+        with panel(cols[1], "Laundering rate by day", "Share of each day's transfers"):
+            show(style(rate_chart(190), 190, legend=False), "dt_rate")
+    with panel(cols[2], "Payment format mix", "Test days · grey = transfers, blue = laundering"):
+        if seg is None:
+            pending()
+        else:
+            show(style(format_mix_chart(190), 190, legend=False), "dt_formats")
+    with panel(cols[3], "Laundering by pattern", "Test days · laundering transfers"):
+        if typ is None:
+            pending()
+        else:
+            show(pattern_chart(190), "dt_patterns")
 
     section("Data quality", "Checks run on the ledger before modelling.")
     with panel(st.container(), "Data checks", f"{n_pass} of {n_checked} pass · information rows describe the data"):
