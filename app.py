@@ -528,12 +528,13 @@ CHECK_INFO = {
     "Top-driver stability": "Changes in the current model's five most important features since the previous version.",
 }
 
-# Decision policy: how a finding becomes a decision. The rating fixes the severity and response; the check fixes the
-# mitigant. Written once, like the limits; every finding below is generated from a check that is outside its limits.
+# Decision policy: how a finding becomes an action. The rating sets the severity and the timing; the check sets what
+# is done. Written once, like the limits; every finding is generated from a check that is outside its limits.
 RESPONSE = {
-    "breach": ("High", "Escalate to the model owner and validation; mitigant in place now; remediation plan before any "
-                       "further material change"),
-    "warn": ("Medium", "Investigate and monitor at every run; remediate by the next periodic review"),
+    "breach": ("High", "Now, escalated",
+               "act now and escalate to the model owner and validation, with a remediation plan before any further "
+               "material change"),
+    "warn": ("Medium", "By next review", "act by the next periodic review and monitor at every run"),
 }
 PERF = "Revalidate; assess a retrain or a challenger"
 COVER = "Compensating control for the gap (targeted rules or manual review); develop features for it"
@@ -557,7 +558,7 @@ def mitigation_status(key: str) -> tuple[tuple[str, str], str]:
     if key == "Feature PSI" and vdays is not None:
         d = vdays.sort_values("date").iloc[-1]
         if d.live_psi < d.frozen_psi:
-            return ("ok", "Mitigant in place"), f"; on {day(d.date, False)} the retrained model is at {d.live_psi:.2f} against " \
+            return ("ok", "Action in place"), f"; on {day(d.date, False)} the retrained model is at {d.live_psi:.2f} against " \
                                                 f"{d.frozen_psi:.2f} for v1.0 unchanged"
     return ("warn", "Open"), ""
 
@@ -686,8 +687,8 @@ CHECK = {c_["check"]: c_ for c_ in CHECKS}
 TAB_SUMMARY = {
     "Overview": "Headline performance against the baseline rules at the selected budget, with the key risk drivers, "
                 "version history and open exceptions.",
-    "Insights": "Findings from failed tests and monitoring checks, each with a standard severity, response and mitigant, "
-                "and the evidence: feature importance across versions, drift, the alert threshold and coverage.",
+    "Insights": "Findings from failed tests and monitoring checks, each with a standard severity and action, and the "
+                "evidence: feature importance across versions, drift, the alert threshold and coverage.",
     "Alerts": "A sample alert queue; for each alert, the red flags that triggered it (grounds for suspicion) and its "
               "SHAP score breakdown.",
     "Documentation": "The version history with the criteria and outcome of every change, validation tests and "
@@ -880,14 +881,14 @@ def typology_chart(height: int) -> go.Figure:
 
 
 def findings() -> list[list]:
-    """Every failed validation test and monitoring check outside its limits, with severity, response, mitigant and
-    status from the decision policy. High first."""
+    """Every failed validation test and monitoring check outside its limits, with severity, action and status from the
+    decision policy. High first."""
     rows = []
     for it in status_items():
-        sev, resp = RESPONSE.get(it["status"], RESPONSE["warn"])
+        sev, timing, _ = RESPONSE.get(it["status"], RESPONSE["warn"])
         status, evidence = mitigation_status(it["key"])
-        rows.append([(it["status"], sev), it["name"], it["kind"], it["result"] + evidence, resp,
-                     MITIGANT.get(it["key"], "Revalidate before further use"), status])
+        rows.append([(it["status"], sev), it["name"], it["kind"], it["result"] + evidence,
+                     f"{timing}: {MITIGANT.get(it['key'], 'Revalidate before further use')}", status])
     return sorted(rows, key=lambda r: r[0][0] != "breach")
 
 
@@ -898,20 +899,21 @@ def insights() -> None:
     top = (CURRENT, sg.sort_values("rank").iloc[0].label) if len(sg) else None
     kpi_row([
         dict(label="Findings", value=str(len(rows)), help="Failed validation tests and monitoring checks outside their limits."),
-        dict(label="High severity", value=str(n_high), help="Failed tests and breaches: escalation and a mitigant now."),
-        dict(label="Medium severity", value=str(len(rows) - n_high), help="Warnings: investigate, remediate by the next review."),
+        dict(label="High severity", value=str(n_high), help="Failed tests and breaches: act now and escalate."),
+        dict(label="Medium severity", value=str(len(rows) - n_high), help="Warnings: act by the next periodic review."),
         dict(label="Top risk driver", value=top[1] if top else "—", delta=f"current model {top[0]}" if top else None, color="off",
              help="The most important feature of the live model, by mean absolute SHAP."),
     ])
-    with panel(st.container(), "Findings and responses",
-               "Every failed validation test and monitoring check outside its limits · severity, response and mitigant follow "
-               "the decision policy below"):
-        st.markdown(table_html(["Severity", "Check", "Source", "Result", "Response", "Mitigant", "Status"], rows, bold=1,
-                               status=(0, 6), widths=[8, 13, 9, 21, 22, 18, 9]), unsafe_allow_html=True)
-        st.caption("**Decision policy.** A failed validation test or a breach is rated High: " + RESPONSE["breach"][1].lower()
-                   + ". A warning is rated Medium: " + RESPONSE["warn"][1].lower() + ". The mitigant depends on the check: "
-                   "drift is addressed by retraining, calibration by restricting scores to ranking, a coverage gap by a "
-                   "compensating control. A finding stays open until the data shows the mitigant working.")
+    with panel(st.container(), "Findings and actions",
+               "Every failed validation test and monitoring check outside its limits · severity and action follow the "
+               "decision policy below"):
+        st.markdown(table_html(["Severity", "Check", "Source", "Result", "Action", "Status"], rows, bold=1,
+                               status=(0, 5), widths=[8, 14, 10, 25, 34, 9]), unsafe_allow_html=True)
+        st.caption(f"**Decision policy.** The severity sets the timing. High (a failed test or a breach), "
+                   f"\"{RESPONSE['breach'][1]}\": {RESPONSE['breach'][2]}. Medium (a warning), \"{RESPONSE['warn'][1]}\": "
+                   f"{RESPONSE['warn'][2]}. The check sets the action: drift is addressed by retraining, calibration by "
+                   "restricting scores to ranking, a coverage gap by a compensating control. A finding stays open until the "
+                   "data shows the action working.")
     a, b = st.columns([1.2, 1])
     n_rows = len({f for rr in ranks(imp).values() for f in rr}) if imp else 0
     with panel(a, "Feature importance by version", "All features, in the current model's order · shade = mean absolute SHAP · "
