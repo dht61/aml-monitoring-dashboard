@@ -78,11 +78,13 @@ against the live model:
   - v1.2, parameter grid: the starting settings won the search again, so no gain (0.494 vs 0.494). Not promoted.
 - 09-10: v1.0.2 scores the day (0.564).
   - Retrain, v1.0.3 (trained 09-06 to 09-09): promoted. On the day 0.569 vs 0.564, drift 0.94 vs 1.54.
-  - v1.3, logistic regression: 0.339. Not promoted.
+  - v1.3, logistic regression: 0.342. Not promoted.
 - Live at the end: v1.0.3, the launch recipe on newer days. None of the three model changes was promoted.
 - Benefit of model updates: on 09-09 and 09-10 the live model scored 0.507 and 0.564, against 0.451 and 0.506 for
   v1.0 left unchanged. In the top 300 a day that is 221 vs 197 and 209 vs 190 laundering transfers caught.
-- Every model rebuilds bit for bit: the same seed and data give the same model fingerprints on each run.
+- Models rebuild bit for bit on the same number of CPU threads: the same seed and data give the same model
+  fingerprints. A different thread count changes the fingerprints; results agree to the third decimal (the logistic
+  regression challenger moved from 0.339 to 0.342 between a 16-thread and a 14-thread run).
 
 The live record (what the result tabs show): each test day scored by the model live that morning (v1.0, v1.0.1,
 v1.0.2), with each model's cut-off set on the days it was last assessed on. At 300 alerts a day:
