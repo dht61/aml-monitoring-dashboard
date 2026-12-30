@@ -175,10 +175,13 @@ a second copy of the metrics.
   - Coverage: laundering outside the named patterns is rarely detected. Open.
   - Baseline rules: two rules detect nothing and the best rule ranks low. Recommended for the baseline.
   - Why: a reviewer wants to know what was learned and what was done about it, with the evidence one click away.
-- **Feature importance by version:** a heatmap of the live versions in order (v1.0, then each promoted retrain), one
-  row per feature in any version's top eight. Shade = mean absolute SHAP on the day the version was assessed, label
-  = rank.
-  - Why: tracks which features the model relies on as it is retrained, and shows which are stable.
+- **Feature importance by version:** a heatmap of the live versions in order (v1.0, then each promoted retrain), with
+  every feature as a row, in the current model's order. Shade = mean absolute SHAP on the day the version was
+  assessed, label = rank, and ↑ or ↓ when a feature moved 10 or more places since the previous version.
+  - Why: tracks which features the model relies on as it is retrained, shows which are stable, and surfaces large
+    moves anywhere in the list, not only at the top. Below the top ten the values are small, so ranks there shuffle
+    easily; the 10-place mark and the shading keep that from reading as a large change.
+  - The Drift and Detection-by-pattern charts sit stacked beside it, and the threshold decision below.
 - **Feature drift:** the largest feature PSI on each test day, for the live model (retrained daily) and for v1.0 left
   unchanged, with the 0.25 breach line.
   - Why: the evidence behind the retraining decision.

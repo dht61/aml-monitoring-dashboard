@@ -761,11 +761,20 @@ def ranks(imp: dict) -> dict:
     return {v: {f: i + 1 for i, f in enumerate(sorted(d, key=d.get, reverse=True))} for v, d in imp.items()}
 
 
-def importance_heatmap(imp: dict, height: int) -> go.Figure:
+def importance_heatmap(imp: dict, height: int, moved: int = 10) -> go.Figure:
+    """Every feature, in the current model's order; ↑/↓ marks a move of `moved`+ places since the previous version."""
     vers, rk = list(imp), ranks(imp)
-    feats = sorted({f for v in vers for f, r in rk[v].items() if r <= 8}, key=lambda f: rk[vers[-1]].get(f, 99))
+    feats = sorted({f for v in vers for f in rk[v]}, key=lambda f: rk[vers[-1]].get(f, 99))
     z = [[imp[v].get(f, np.nan) for v in vers] for f in feats]
-    text = [[f"#{rk[v][f]}" if f in rk[v] else "" for v in vers] for f in feats]
+
+    def cell(f, k):
+        r = rk[vers[k]].get(f)
+        if r is None:
+            return ""
+        prev = rk[vers[k - 1]].get(f) if k else None
+        arrow = (" ↑" if r < prev else " ↓") if prev is not None and abs(r - prev) >= moved else ""
+        return f"#{r}{arrow}"
+    text = [[cell(f, k) for k in range(len(vers))] for f in feats]
     fig = go.Figure(go.Heatmap(z=z, x=vers, y=[FEATURE_NAMES.get(f, f) for f in feats], text=text, texttemplate="%{text}",
                                textfont=dict(color="#0b0b0b", size=11), colorscale=[[0, "#f3f7fd"], [1, "#5b9be6"]],
                                showscale=False, xgap=2, ygap=2,
@@ -903,27 +912,29 @@ def insights() -> None:
                "What the evidence shows, the decision taken on each finding, and where the evidence is"):
         st.markdown(table_html(["Area", "Finding", "Decision", "Status", "Evidence"], rows, status=3), unsafe_allow_html=True)
     a, b = st.columns([1.2, 1])
-    n_rows = len({f for rr in ranks(imp).values() for f, r_ in rr.items() if r_ <= 8}) if imp else 0
-    height = max(320, 60 + 30 * n_rows)
-    with panel(a, "Feature importance by version", "Live versions in order · shade = mean absolute SHAP · # = rank"):
+    n_rows = len({f for rr in ranks(imp).values() for f in rr}) if imp else 0
+    with panel(a, "Feature importance by version", "All features, in the current model's order · shade = mean absolute SHAP · "
+               "# = rank · ↑↓ = moved 10+ places since the previous version"):
         if imp:
-            show(importance_heatmap(imp, height), "in_imp")
+            show(importance_heatmap(imp, 60 + 21 * n_rows), "in_imp")
         else:
             pending()
-    with panel(b, "Feature drift", "Largest feature PSI each test day · live model retrained daily against v1.0 unchanged"):
-        if vdays is None:
-            pending()
-        else:
-            show(drift_chart(height), "in_drift")
-    a, b = st.columns(2)
-    with panel(a, "Threshold decision", f"Validation days · F1 is highest at {DEFAULT_BUDGET} alerts per day, set as the default"):
+    with b:
+        with panel(st.container(), "Feature drift", "Largest feature PSI each test day · live model retrained daily against "
+                   "v1.0 unchanged"):
+            if vdays is None:
+                pending()
+            else:
+                show(drift_chart(300), "in_drift")
+        with panel(st.container(), "Detection by laundering pattern", f"{'Live record' if LIVE_REC else 'Test days'} · "
+                   f"{DEFAULT_BUDGET} alerts per day · criterion 30% per pattern"):
+            if typ is None:
+                pending()
+            else:
+                show(typology_chart(300), "in_typ")
+    with panel(st.container(), "Threshold decision",
+               f"Validation days · F1 is highest at {DEFAULT_BUDGET} alerts per day, set as the default"):
         show(threshold_chart(320), "in_threshold")
-    with panel(b, "Detection by laundering pattern", f"{'Live record' if LIVE_REC else 'Test days'} · {DEFAULT_BUDGET} alerts "
-               "per day · criterion 30% per pattern"):
-        if typ is None:
-            pending()
-        else:
-            show(typology_chart(320), "in_typ")
 
 
 def validation_monitoring() -> None:
