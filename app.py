@@ -358,17 +358,12 @@ if "budget" not in st.session_state:
 
 with st.sidebar:
     st.markdown("**About**")
-    st.caption("A transaction-monitoring model for anti-money laundering, built on synthetic bank transfers and "
-               "presented as a model owner would present it for review.")
+    st.caption("A transaction-monitoring model for anti-money laundering, built on synthetic bank transfers.")
     st.markdown("**Objective**")
     st.caption("Rank each day's transfers so investigators review the most likely laundering first, within a fixed "
-               "daily alert budget, and outperform a rules-based baseline.")
-    st.markdown("**Demonstrates**")
-    st.caption("- **Performance**: detection and precision against the baseline rules at the same workload\n"
-               "- **Validation**: out-of-time testing against a pre-defined test register\n"
-               "- **Explainability**: SHAP attributions and grounds for suspicion for each alert\n"
-               "- **Governance**: every change versioned, judged by fixed criteria and documented")
-    st.markdown("**Pages**")
+               "daily alert budget. Demonstrates a model that outperforms baseline rules, is validated, explains "
+               "each alert and is version-controlled.")
+    st.markdown("**Tabs**")
     st.caption("- **Overview**: headline results and exceptions\n"
                "- **Insights**: discrimination, calibration, stability and the threshold decision\n"
                "- **Alerts**: the alert queue and the reasons behind each alert\n"

@@ -53,8 +53,7 @@ A model changes in two ways, and the versions are shown as one story that mixes 
 
 ## Shared elements
 
-- **Sidebar overview:** About, Objective, Demonstrates (performance, validation, explainability, governance) and
-  Pages, above the controls.
+- **Sidebar overview:** About, Objective (including what the dashboard demonstrates) and Tabs, above the controls.
   - Why: a reviewer opening the dashboard cold should know in under a minute what it is, what it is for and
     where each part of the case is. It stays visible on every page.
 - **Alert budget (sidebar):** how many alerts a day investigators can work.

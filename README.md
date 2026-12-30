@@ -25,8 +25,7 @@ Every page has the same layout: a row of four headline numbers, then a grid of c
   - Then the baseline rules: a minimal rule set illustrating how a current system might operate. Each rule's
     description, condition, features, ledger fields, thresholds tested, and precision and volume on test.
 
-The sidebar states what the dashboard is, its objective, what it demonstrates and what each page covers, then sets the
-daily alert budget.
+The sidebar states what the dashboard is, its objective and what each tab covers, then sets the daily alert budget.
 
 ## How versions are documented
 
