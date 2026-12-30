@@ -26,9 +26,9 @@ The red flags behind each alert follow the "grounds for suspicion" that a suspic
 Layout rules, from dashboard design guidance (Tableau, Microsoft Power BI, Stephen Few) and Streamlit's dashboard
 guide:
 
-- A row of four headline numbers sits at the top of every page.
+- A row of four headline numbers sits at the top of every tab except the Introduction.
 - The main chart is the largest and sits top-left. A few supporting cards go beside it and below.
-- About 6 to 8 visuals per page, one subject per page.
+- About 6 to 8 visuals per tab, one subject per tab.
 - Cards in a row are the same height.
 - If one number answers the question, show the number, not a chart.
 - If a question is answered on another page, link to it rather than repeat it.
@@ -53,26 +53,38 @@ A model changes in two ways, and the versions are shown as one story that mixes 
 
 ## Shared elements
 
-- **Sidebar overview:** About, Objective (including what the dashboard demonstrates) and Tabs, above the controls.
-  - Why: a reviewer opening the dashboard cold should know in under a minute what it is, what it is for and
-    where each part of the case is. It stays visible on every page.
-- **Alert budget (sidebar):** how many alerts a day investigators can work.
+- **Alert budget (sidebar, top):** how many alerts a day investigators can work.
   - The model's score threshold is the cut that gives this many alerts on the validation days. It is applied to
     the test days unchanged.
   - Every performance number follows the slider.
   - A one-sentence note under the slider says what the budget is, how the threshold follows from it, and why the
     default is 300 (the best balance of precision and recall on validation).
   - Why: alert capacity is the real constraint in a monitoring team. Accuracy only means something at a stated
-    workload.
+    workload. It sits at the top so it is always in view.
+- **About (sidebar):** what the dashboard is, in one line, and why gradient boosting was chosen (simplicity of use).
 - **Specification (sidebar):** the data, each part of the split (dates, transfers, laundering), the model (type,
   features, trees), the versions (launch and live), the baseline and the explainability method.
   - Why: the facts every number on the dashboard rests on, in one place, visible from every tab.
-- **Header line:** the test period, transfers, laundering count, the version these pages show (v1.0 as launched),
-  the version live now, and the current budget.
-  - Why: every number on the page depends on these, so they are stated once. The Overview, Insights and Alerts
-    pages show v1.0's full validation. The versions that came after it are on the Documentation page.
-- **Four pages:** Overview, Insights, Alerts and Documentation.
-  - Why: one subject per page. The Overview links into the other three.
+- **Scope line:** under the tab bar on Overview, Insights and Alerts: results for v1.0 at launch, the test period
+  and the budget.
+  - Why: those three tabs show v1.0's full validation. The versions after it are on the Documentation tab.
+- **Five tabs:** Introduction, Overview, Insights, Alerts and Documentation.
+  - Why: one subject per tab. The Introduction tells the story in brief; the other four hold the evidence.
+
+## Introduction
+
+The landing tab: a short README for the dashboard. It says what was built and why, and points to where each part
+of the case is. No headline numbers: it introduces the other tabs rather than repeating them.
+
+- **Purpose:** what the model does and what it is compared with.
+- **Data:** the four parts of the split, each with its dates, transfers, laundering count and use.
+  - Why: every result depends on which days were used for what. Test days are never used for a choice.
+- **Approach:** the model and why it was chosen, the baseline, the alert threshold, explainability and versioning.
+- **Key results:** detection and precision against the rules at the default budget, validation tests passed and
+  open findings, and the outcome of the version timeline.
+- **Version history:** one line per day, generated from the version log, ending with the live version.
+- **Tab cards:** one card per tab with what it holds and an Open button.
+  - Why: a reader new to the dashboard knows where to look before opening anything.
 
 ## Overview
 

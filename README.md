@@ -9,8 +9,10 @@ is IBM's synthetic AML transactions (HI-Small, 5.08M transfers).
 
 What each element means, why it is there and what was left out: [DESIGN.md](DESIGN.md).
 
-Every page has the same layout: a row of four headline numbers, then a grid of cards of equal height.
+Every tab after the Introduction has the same layout: a row of four headline numbers, then a grid of cards of equal
+height.
 
+- **Introduction**: purpose, the data split, the approach, key results, the version history and a card for each tab.
 - **Overview**: alerts / day, detection rate, false positive rate, PR-AUC; the main charts (detection by budget,
   alert outcomes, top drivers, versions, status). Each card's Details button opens the page behind it.
 - **Insights**: discrimination, calibration and stability. Detection by budget, the threshold decision (validation
@@ -25,7 +27,8 @@ Every page has the same layout: a row of four headline numbers, then a grid of c
   - Then the baseline rules: a minimal rule set illustrating how a current system might operate. Each rule's
     description, condition, features, ledger fields, thresholds tested, and precision and volume on test.
 
-The sidebar states what the dashboard is, its objective and what each tab covers, then sets the daily alert budget.
+The sidebar sets the daily alert budget, then gives a one-line about and the specification (data, split, model,
+versions, baseline).
 
 ## How versions are documented
 

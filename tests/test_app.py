@@ -1,4 +1,4 @@
-"""Headless smoke test: runs the app, changes the budget, opens every view, checks nothing throws."""
+"""Headless smoke test: runs the app, opens every tab, changes the budget, checks nothing throws."""
 from pathlib import Path
 
 from streamlit.testing.v1 import AppTest
@@ -13,6 +13,16 @@ def ok(at):
 
 def test_app_runs_and_reacts():
     at = AppTest.from_file(APP, default_timeout=120).run()
+    ok(at)
+    assert at.session_state["view"] == "Introduction"
+    for target in ("Overview", "Insights", "Alerts", "Documentation"):   # each tab card opens its tab
+        at.session_state["view"] = "Introduction"
+        at.run()
+        at.button(key=f"go_intro_{target.lower()}").click().run()
+        ok(at)
+        assert at.session_state["view"] == target, target
+    at.session_state["view"] = "Overview"
+    at.run()
     ok(at)
     labels = [m.label for m in at.metric]
     assert labels == ["Alerts / day", "Detection rate", "False positive rate", "PR-AUC"], labels

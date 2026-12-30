@@ -358,22 +358,6 @@ if "budget" not in st.session_state:
     st.session_state.budget = DEFAULT_BUDGET
 
 with st.sidebar:
-    st.markdown("**About**")
-    st.caption("A transaction-monitoring model for anti-money laundering, built on synthetic bank transfers.")
-    st.markdown("**Objective**")
-    st.caption("Rank each day's transfers so investigators review the most likely laundering first, within a fixed "
-               "daily alert budget. The dashboard sets out performance against a rules baseline, out-of-time "
-               "validation, alert-level explainability, and version control with documented decisions.")
-    st.markdown("**Tabs**")
-    st.caption("- **Overview**: headline performance against the baseline rules at the selected budget, with the main "
-               "risk drivers, version history and open exceptions\n"
-               "- **Insights**: out-of-time ranking quality, calibration and stability, the evidence behind the alert "
-               "threshold, the validation test register and monitoring checks\n"
-               "- **Alerts**: a sample alert queue; for each alert, the red flags that triggered it (grounds for "
-               "suspicion) and its SHAP score breakdown\n"
-               "- **Documentation**: the version history with the criteria and outcome of every change, global "
-               "explainability, the model card and the baseline rule definitions")
-    st.divider()
     budget = st.select_slider("Alert budget / day", options=BUDGETS, key="budget",
                               help="All figures on every tab update with this setting.")
     st.button("Reset", disabled=budget == DEFAULT_BUDGET,
@@ -382,6 +366,9 @@ with st.sidebar:
                "the validation days, then applied unchanged to the test days (default "
                f"{DEFAULT_BUDGET}, the best balance of precision and recall on validation).")
     st.divider()
+    st.markdown("**About**")
+    st.caption("A transaction-monitoring model for anti-money laundering, built on synthetic bank transfers. Gradient "
+               "boosting was selected for its simplicity of use.")
     st.markdown("**Specification**")
     spec = [f"**Data** IBM AML HI-Small (synthetic), {period(f'{days_.date.min()} to {days_.date.max()}')}, "
             f"{short(days_.transactions.sum())} transfers"] if days_ is not None else ["**Data** IBM AML HI-Small (synthetic)"]
@@ -402,11 +389,9 @@ m_row, r_row = at_budget("model", budget), at_budget("rules", budget)
 
 # ---------- header ----------
 st.markdown("## Transaction Monitoring")
-st.caption(f"Test {period(kpis.test_period)} · {short(N_TEST)} txns · {N_LAUND:,} laundering · v1.0 as launched "
-           f"(live now {LIVE_VERSION}) · budget {budget:,}/day")
 
 
-VIEWS = ["Overview", "Insights", "Alerts", "Documentation"]
+VIEWS = ["Introduction", "Overview", "Insights", "Alerts", "Documentation"]
 st.session_state.setdefault("view_prev", VIEWS[0])
 st.session_state.setdefault("view", st.session_state.view_prev)
 
@@ -422,8 +407,8 @@ def open_view(v: str) -> None:
     st.session_state.update(view=v, view_prev=v)
 
 
-def details(target: str, key: str) -> None:
-    st.button("Details →", key=f"go_{key}", on_click=open_view, args=(target,))
+def details(target: str, key: str, label: str = "Details →") -> None:
+    st.button(label, key=f"go_{key}", on_click=open_view, args=(target,))
 
 
 def outcomes_grid() -> None:
@@ -528,6 +513,79 @@ def section(title: str, sub: str) -> None:
 
 
 CHECK = {c_["check"]: c_ for c_ in CHECKS}
+
+
+# ---------- Introduction: what this is, the approach, the version story, and where each part is ----------
+TAB_SUMMARY = {
+    "Overview": "Headline performance against the baseline rules at the selected budget, with the main risk drivers, "
+                "version history and open exceptions.",
+    "Insights": "Out-of-time ranking quality, calibration and stability, the evidence behind the alert threshold, the "
+                "validation test register and monitoring checks.",
+    "Alerts": "A sample alert queue; for each alert, the red flags that triggered it (grounds for suspicion) and its "
+              "SHAP score breakdown.",
+    "Documentation": "The version history with the criteria and outcome of every change, global explainability, the "
+                     "model card and the baseline rule definitions.",
+}
+SPLIT_USE = {"Burn-in": "Feature history only", "Train": "Model fitting", "Validation": "Threshold and tree count",
+             "Test": "All reported results"}
+
+
+def introduction() -> None:
+    section("Purpose", "A transaction-monitoring model for anti-money laundering, built on synthetic bank transfers. It ranks "
+                       "each day's transfers so investigators review the most likely laundering first, within a fixed daily "
+                       "alert budget, and is compared against a rules-based baseline.")
+    if days_ is not None:
+        cards = []
+        for role, g in days_.groupby("role", sort=False):
+            span = period(f"{g.date.min()} to {g.date.max()}") if len(g) > 1 else day(g.date.iloc[0], False)
+            cards.append(f"<div class='s'><div class='k'>{escape(role)}</div><div class='n'>{escape(span)}</div>"
+                         f"<div class='v'>{short(g.transactions.sum())} transfers · {int(g.laundering.sum()):,} laundering</div>"
+                         f"<div class='t'>{escape(SPLIT_USE.get(role, ''))}</div></div>")
+        with st.container(border=True):
+            card_head("Data", f"IBM AML HI-Small (synthetic) · {short(days_.transactions.sum())} transfers · about 1 in 1,000 "
+                              "is laundering · every feature uses only earlier data")
+            st.markdown(f"<div class='fc-flow'>{'<div class=a>→</div>'.join(cards)}</div>", unsafe_allow_html=True)
+
+    a, b = st.columns(2)
+    n_feat = int(ADOPTED.features) if ADOPTED is not None else len(sg)
+    with panel(a, "Approach"):
+        st.markdown(
+            f"- **Model**: gradient boosting (scikit-learn), selected for simplicity of use; {n_feat} features describing "
+            "the transfer, recent account activity and the payment network\n"
+            f"- **Baseline**: {len(rules)} rules representative of current monitoring, thresholds tuned on the training days\n"
+            "- **Alert threshold**: set on the validation days to produce the daily alert budget, then applied unchanged\n"
+            "- **Explainability**: SHAP attributions and plain-language red flags for every alert\n"
+            "- **Versioning**: after launch, each test day brings a retrain on new data and one model change, each "
+            "adopted only if it meets fixed criteria")
+    with panel(b, "Key results", f"Test days · {DEFAULT_BUDGET} alerts a day"):
+        lines = [f"- **Detection**: {pct(kpis.model_recall)} of laundering, against {pct(kpis.rules_recall)} for the rules",
+                 f"- **Precision**: {pct(kpis.model_precision)} of alerts are laundering, against {pct(kpis.rules_precision)}"]
+        if vtests is not None:
+            failed = ", ".join(t.lower() for t in vtests[vtests.status == "fail"].test)
+            lines.append(f"- **Validation**: {N_PASS} of {len(vtests)} tests passed" + (f"; open findings: {failed}" if failed else ""))
+        if steps is not None and vdays is not None:
+            after = steps[steps.kind != "Launch"]
+            diff = vdays[vdays.live_version != "v1.0"]
+            better = int((diff.live_pr_auc > diff.frozen_pr_auc).sum())
+            lines.append(f"- **Versioning**: {int((after.decision == 'Adopted').sum())} of {len(after)} changes adopted; the "
+                         f"updated model outperformed v1.0 left unchanged on {better} of {len(diff)} days")
+        st.markdown("\n".join(lines))
+
+    if steps is not None:
+        def what(r) -> str:
+            if r.kind == "Launch":
+                return f"{r.version} launched after full validation"
+            change = "retrained on new data" if r.kind == "Data refresh" else str(r.change).split(": ", 1)[-1]
+            return f"{change} ({r.version}, {r.decision.lower()})"
+        lines = [f"- **{day(d, False)}**: " + "; ".join(what(r) for r in g.itertuples())
+                 for d, g in steps.groupby("date", sort=False)]
+        with panel(st.container(), "Version history", "Launch, then each test day a retrain on new data and one model change",
+                   ("Documentation", "intro_versions")):
+            st.markdown("\n".join(lines + [f"- **Live**: {LIVE_VERSION}"]))
+
+    for c_, (name, text) in zip(st.columns(len(TAB_SUMMARY)), TAB_SUMMARY.items()):
+        with panel(c_, name, text, (name, f"intro_{name.lower()}", "Open →")):
+            pass
 
 
 # ---------- Overview: headline numbers and the main charts; each card opens its page ----------
@@ -944,4 +1002,7 @@ def versions() -> None:
 
 # ---------- layout ----------
 view = st.segmented_control("View", VIEWS, key="view", on_change=keep, args=("view",), label_visibility="collapsed")
-{"Overview": overview, "Insights": insights, "Alerts": alerts, "Documentation": documentation}[view]()
+if view in ("Overview", "Insights", "Alerts"):
+    st.caption(f"Results for v1.0 at launch · test period {period(kpis.test_period)} · {budget:,} alerts a day")
+{"Introduction": introduction, "Overview": overview, "Insights": insights, "Alerts": alerts,
+ "Documentation": documentation}[view]()
