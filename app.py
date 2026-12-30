@@ -102,16 +102,27 @@ def load_opt(name: str) -> pd.DataFrame | None:
     return load(name) if (DATA / f"{name}.json").exists() else None
 
 
-kpis = load("kpis").iloc[0]
-op = load("operating_points")
-daily = load("daily").sort_values("date")
-calib = load("calibration")
+# The result tabs show the live record (each test day scored by the model live that morning) once the timeline has
+# written it; the launch evaluation of v1.0 stays the evidence for the launch decisions (threshold, test register).
+LIVE_REC = (DATA / "live_kpis.json").exists()
+
+
+def pick(name: str) -> pd.DataFrame:
+    return load(f"live_{name}") if LIVE_REC and (DATA / f"live_{name}.json").exists() else load(name)
+
+
+kpis_launch = load("kpis").iloc[0]
+op_launch = load("operating_points")
+kpis = pick("kpis").iloc[0]
+op = pick("operating_points")
+daily = pick("daily").sort_values("date")
+calib = pick("calibration")
 rules = load("rules")
-sg = load("shap_global")
-sp = load("shap_points")
-sl = load("shap_local")
-queue = load("alert_queue")
-fdrift = load("feature_drift")
+sg = pick("shap_global")
+sp = pick("shap_points")
+sl = pick("shap_local")
+queue = pick("alert_queue")
+fdrift = pick("feature_drift")
 dq = load("data_quality")
 card = load("model_card")
 vtests = load_opt("validation_tests")
@@ -119,8 +130,10 @@ runs = load_opt("run_log")          # the launch run (v1.0) and its full validat
 steps = load_opt("versions")        # the timeline: launch, then each day a data refresh and a model change
 vdays = load_opt("version_days")    # each test day: the model live that morning vs v1.0 never changed
 days_ = load_opt("days")            # each day of data: role in the split, transfers, laundering
-typ = load_opt("typology_coverage") # detection by laundering pattern at the default budget
-seg = load_opt("segments")          # detection by payment format, bank, currency at the default budget
+typ = pick("typology_coverage") if (DATA / "typology_coverage.json").exists() else None  # detection by laundering pattern
+seg = pick("segments") if (DATA / "segments.json").exists() else None                  # detection by payment format etc.
+CURRENT = str(kpis.get("current_version", "v1.0")) if LIVE_REC else "v1.0"
+LIVE_SEQ = " → ".join(kpis["live_versions"]) if LIVE_REC else "v1.0"
 
 FEATURE_NAMES = {
     "fmt": "Payment type", "s_pagerank": "Sender PageRank", "r_pagerank": "Receiver PageRank",
@@ -266,8 +279,9 @@ def scorecard() -> list[dict]:
     out.append(dict(check="PR-AUC", value=f"{kpis.model_pr_auc:.3f}", detail=f"Validation {kpis.valid_pr_auc:.3f}", limits=drop,
                     status=grade(1 - kpis.model_pr_auc / kpis.valid_pr_auc, LIMITS["drop"])))
     m = at_budget("model", DEFAULT_BUDGET)
-    out.append(dict(check="Detection rate", value=pct(m.recall), detail=f"Validation {pct(m.valid_recall)}", limits=drop,
-                    status=grade(1 - m.recall / m.valid_recall, LIMITS["drop"])))
+    ml = op_launch[(op_launch.method == "model") & (op_launch.budget_per_day == DEFAULT_BUDGET)].iloc[0]
+    out.append(dict(check="Detection rate", value=pct(m.recall), detail=f"Validation {pct(ml.valid_recall)}", limits=drop,
+                    status=grade(1 - m.recall / ml.valid_recall, LIMITS["drop"])))
     test = daily[daily.period.str.startswith("Test")]
     busy = test.loc[test.model_alerts.idxmax()]
     out.append(dict(check="Peak alert volume", value=num(busy.model_alerts), detail=f"{day(busy.date)} · budget {DEFAULT_BUDGET}",
@@ -385,8 +399,12 @@ with st.sidebar:
               on_click=lambda: st.session_state.update(budget=DEFAULT_BUDGET))
     _m, _r = at_budget("model", budget), at_budget("rules", budget)
     st.caption("Alerts investigators can review per day.\n"
-               "- A score cut-off is set on the validation days so that it yields this many alerts a day.\n"
-               "- The same cut-off is applied unchanged to the test days. At this budget the model raises "
+               + ("- Each live model's score cut-off is set on the days it was last assessed on (validation for v1.0, then "
+                  "each retrain's assessment day) so that it yields this many alerts a day there.\n"
+                  "- The cut-off is applied unchanged to the next day. At this budget the live models raise "
+                  if LIVE_REC else
+                  "- A score cut-off is set on the validation days so that it yields this many alerts a day.\n"
+                  "- The same cut-off is applied unchanged to the test days. At this budget the model raises ") +
                f"{num(_m.test_alerts_per_day)} alerts a day and the rules {num(_r.test_alerts_per_day)}.\n"
                f"- Default {DEFAULT_BUDGET}: the best balance of precision and recall on validation.")
     st.divider()
@@ -561,7 +579,7 @@ def progression_chart(metric: str, height: int, labels: bool = True) -> go.Figur
 
 
 def threshold_chart(height: int) -> go.Figure:
-    s_ = op[op.method == "model"].sort_values("budget_per_day")
+    s_ = op_launch[op_launch.method == "model"].sort_values("budget_per_day")
     f1 = 2 * s_.valid_precision * s_.valid_recall / (s_.valid_precision + s_.valid_recall)
     fig = go.Figure()
     for y_, name, dash in ((s_.valid_precision, "Precision", "dot"), (s_.valid_recall, "Recall", "solid"), (f1, "F1", "solid")):
@@ -639,11 +657,12 @@ def introduction() -> None:
             f"- **Model**: gradient boosting (scikit-learn), selected for simplicity of use; {n_feat} features describing "
             "the transfer, recent account activity and the payment network\n"
             f"- **Baseline**: {len(rules)} rules representative of current monitoring, thresholds tuned on the training days\n"
-            "- **Alert threshold**: set on the validation days to produce the daily alert budget, then applied unchanged\n"
+            "- **Alert threshold**: each live model's cut-off is set on the days it was last assessed on to produce the daily "
+            "alert budget, then applied unchanged to the next day\n"
             "- **Explainability**: SHAP attributions and plain-language red flags for every alert\n"
             "- **Versioning**: after launch, each test day brings a scheduled retrain, which always goes live with its changes "
             "documented, and one model change, promoted only if it meets fixed criteria")
-    with panel(b, "Key results", f"Test days · {DEFAULT_BUDGET} alerts a day"):
+    with panel(b, "Key results", f"{'Live record' if LIVE_REC else 'Test days'} · {DEFAULT_BUDGET} alerts a day"):
         lines = [f"- **Detection**: {pct(kpis.model_recall)} of laundering, against {pct(kpis.rules_recall)} for the rules",
                  f"- **Precision**: {pct(kpis.model_precision)} of alerts are laundering, against {pct(kpis.rules_precision)}"]
         if vtests is not None:
@@ -701,12 +720,14 @@ def overview() -> None:
                   f"Baseline rules {kpis.rules_pr_auc:.3f}; random ranking {kpis.baseline_pr_auc:.4f}."),
     ])
     a, b = st.columns([1.3, 1])
-    with panel(a, "Detection rate by budget", "Test days · dashed line = selected budget", ("Insights", "performance")):
+    with panel(a, "Detection rate by budget", f"{'Live record' if LIVE_REC else 'Test days'} · dashed line = selected budget",
+               ("Insights", "performance")):
         show(budget_chart("recall", budget, 320), "ov_recall")
     with panel(b, "Alert outcomes", "Test days combined · blue = correct outcome", ("Alerts", "alerts")):
         outcomes_grid()
     a, b, c3 = st.columns(3)
-    with panel(a, "Key risk drivers", "v1.0 at launch · feature importance over 20,000 test transfers", ("Documentation", "explain")):
+    with panel(a, "Key risk drivers", f"{'Current model ' if LIVE_REC else ''}{CURRENT} · feature importance over 20,000 transfers",
+               ("Documentation", "explain")):
         show(shap_bars(6, 360), "ov_shap")
     with panel(b, "Version history", f"PR-AUC when assessed · blue = promoted · live {LIVE_VERSION}", ("Documentation", "versions")):
         if steps is None:
@@ -837,7 +858,7 @@ def findings() -> list[list]:
                     f"mid-ranked features move between retrains, e.g. {FEATURE_NAMES.get(swing, swing)} between #{lo} and #{hi}.",
                     "Record feature importance at every retrain; a change in the top five triggers a review.",
                     ("ok", "Actioned"), "Feature importance by version, below"])
-    m = at_budget("model", DEFAULT_BUDGET)
+    m = op_launch[(op_launch.method == "model") & (op_launch.budget_per_day == DEFAULT_BUDGET)].iloc[0]
     f1 = 2 * m.valid_precision * m.valid_recall / (m.valid_precision + m.valid_recall)
     out.append(["Threshold", f"On validation, F1 is highest at {DEFAULT_BUDGET} alerts a day ({f1:.2f}: {pct(m.valid_precision)} "
                 f"precision, {pct(m.valid_recall)} recall).",
@@ -870,15 +891,12 @@ def insights() -> None:
     rows = findings()
     n_done = sum(r[3][1] == "Actioned" for r in rows)
     imp = lineage_importance()
-    top = None
-    if imp:
-        last = list(imp)[-1]
-        top = (last, FEATURE_NAMES.get(max(imp[last], key=imp[last].get), ""))
+    top = (CURRENT, sg.sort_values("rank").iloc[0].label) if len(sg) else None
     kpi_row([
         dict(label="Findings", value=str(len(rows)), help="What the launch validation and the version timeline show."),
         dict(label="Actioned", value=str(n_done), help="Findings with a decision already in effect."),
         dict(label="Open", value=str(len(rows) - n_done), help="Findings that need further work, or a recommendation for the baseline."),
-        dict(label="Top risk driver", value=top[1] if top else "—", delta=f"live model {top[0]}" if top else None, color="off",
+        dict(label="Top risk driver", value=top[1] if top else "—", delta=f"current model {top[0]}" if top else None, color="off",
              help="The most important feature of the live model, by mean absolute SHAP."),
     ])
     with panel(st.container(), "Findings and decisions",
@@ -900,7 +918,8 @@ def insights() -> None:
     a, b = st.columns(2)
     with panel(a, "Threshold decision", f"Validation days · F1 is highest at {DEFAULT_BUDGET} alerts per day, set as the default"):
         show(threshold_chart(320), "in_threshold")
-    with panel(b, "Detection by laundering pattern", f"Test days · {DEFAULT_BUDGET} alerts per day · criterion 30% per pattern"):
+    with panel(b, "Detection by laundering pattern", f"{'Live record' if LIVE_REC else 'Test days'} · {DEFAULT_BUDGET} alerts "
+               "per day · criterion 30% per pattern"):
         if typ is None:
             pending()
         else:
@@ -918,8 +937,8 @@ def validation_monitoring() -> None:
                      ("ok", "Pass") if t.status == "pass" else ("breach", "Fail")] for t in vtests.itertuples()]
             st.markdown(table_html(["Test", "Purpose", "Criterion", "Result", "Outcome"], rows, status=4), unsafe_allow_html=True)
     with panel(st.container(), "Monitoring checks",
-               f"{N_BREACH} breach, {N_WARN} warnings · run on the test days as they would be daily in production · limits are "
-               "illustrative"):
+               f"{N_BREACH} breach, {N_WARN} warnings · run on the {'live record' if LIVE_REC else 'test days'}, as they would "
+               "be daily in production · limits are illustrative"):
         rows = [[CHECK_NAME.get(c["check"], c["check"]), CHECK_INFO.get(c["check"], ""), c["value"], c["detail"], c["limits"],
                  (c["status"], STATUS_WORD[c["status"]])] for c in CHECKS]
         st.markdown(table_html(["Check", "Monitors", "Value", "Detail", "Limits", "Status"], rows, status=5), unsafe_allow_html=True)
@@ -944,10 +963,12 @@ def alerts() -> None:
     ids = list(q.index)
     has_grounds = "grounds" in queue.columns
     a, b = st.columns([2, 1])
-    with panel(a, "Alert queue", f"Sample of {len(q)} test-day alerts · select a row to review"):
+    with panel(a, "Alert queue", f"Sample of {len(q)} alerts from the {'live record' if LIVE_REC else 'test days'} · select a row "
+               "to review"):
         view = pd.DataFrame({
             "Alert": ids,
             "Time": q.time.to_numpy(),
+            **({"Model": q.version.to_numpy()} if "version" in q.columns else {}),
             "Amount": [f"${v:,.0f}" for v in q.amount_usd],
             "Score": q.score.to_numpy(),
             "Red flags": [len(g) for g in q.grounds] if has_grounds else [0] * len(q),
@@ -1026,8 +1047,8 @@ def documentation() -> None:
                                "promoted on schedule with its changes recorded, and one model change on the same days, promoted "
                                "only if it meets its criteria against the live model. The live model scores the following day.")
     versions()
-    section("Validation and monitoring", "The tests v1.0 passed or failed before launch, and the checks that would run daily in "
-                                         "production, each with its purpose and limits.")
+    section("Validation and monitoring", "The tests v1.0 passed or failed before launch, and the monitoring checks on the "
+                                         + ("live record" if LIVE_REC else "test days") + ", each with its purpose and limits.")
     validation_monitoring()
     section("Explainability", "SHAP values measure each feature's contribution to a transfer's score, in log-odds; for each "
                               "transfer they sum exactly to the model's output.")
@@ -1073,7 +1094,7 @@ def rules_table() -> None:
     with st.container(border=True):
         card_head("Rule definitions and performance",
                   "Threshold: the most precise on the training days that flags at least 1 in 10,000 transfers · "
-                  "# = feature rank in the model · test figures with all rules active, no alert budget")
+                  f"# = feature rank in the current model ({CURRENT}) · test figures with all rules active, no alert budget")
         view = pd.DataFrame({
             "Rule": rules.rule, "Description": [d[0] for d in doc], "Condition": rules.scenario,
             "Features": [reads(d[1]) for d in doc], "Fields": [d[2] for d in doc],
@@ -1120,9 +1141,10 @@ def how_it_works() -> None:
 
 def explain_charts() -> None:
     a, b = st.columns(2)
-    with panel(a, "Feature importance", "Mean absolute SHAP value over 20,000 test transfers · colour = feature group"):
+    with panel(a, "Feature importance", f"{'Current model ' if LIVE_REC else ''}{CURRENT} · mean absolute SHAP over 20,000 "
+               "transfers · colour = feature group"):
         show(shap_bars(12, 420), "exp_bars")
-    with panel(b, "SHAP summary", "One dot per transfer · darker = higher feature value"):
+    with panel(b, "SHAP summary", f"{CURRENT} · one dot per transfer · darker = higher feature value"):
         feats = list(dict.fromkeys(sp.feature))
         labels = {f_: sp.loc[sp.feature == f_, "label"].iloc[0] for f_ in feats}
         rng = np.random.default_rng(0)
@@ -1300,6 +1322,7 @@ def versions() -> None:
 # ---------- layout ----------
 view = st.segmented_control("View", VIEWS, key="view", on_change=keep, args=("view",), label_visibility="collapsed")
 if view in ("Overview", "Insights", "Alerts"):
-    st.caption(f"Results for v1.0 at launch · test period {period(kpis.test_period)} · {budget:,} alerts a day")
+    st.caption(f"Live record {period(kpis.test_period)}: {LIVE_SEQ} · current model {CURRENT} · {budget:,} alerts a day"
+               if LIVE_REC else f"Results for v1.0 at launch · test period {period(kpis.test_period)} · {budget:,} alerts a day")
 {"Introduction": introduction, "Overview": overview, "Insights": insights, "Alerts": alerts,
  "Documentation": documentation}[view]()

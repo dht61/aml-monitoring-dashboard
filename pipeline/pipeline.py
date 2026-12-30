@@ -630,6 +630,67 @@ class GBoost:
         return pickle.dumps(self.m)
 
 
+# ----------------------------------------------------------------------------- indicators: typology -> red flag -> ledger fields
+# Red flags from typology guidance, each written as a yes/no test on the ledger. Evidence is measured on the
+# training days (analysis) and checked again on the test days.
+NAMED = ["FAN-OUT", "FAN-IN", "GATHER-SCATTER", "SCATTER-GATHER", "STACK", "CYCLE", "BIPARTITE", "RANDOM"]
+s_out72 = count_events(S, t, S, t, 3 * DAY)
+s_in72 = count_events(R, t, S, t, 3 * DAY)
+s_cnt = count_events(S, t, S, t)
+s_avg = sum_events(S, t, log_amt, S, t) / np.maximum(s_cnt, 1)
+secs_in = np.nan_to_num(Fv("s_secs_since_prev_in"), nan=np.inf)
+secs_out = np.nan_to_num(Fv("s_secs_since_prev_out"), nan=0.0)
+r_pr = np.nan_to_num(pr_log[R], nan=-np.inf)
+big_amt = np.quantile(log_amt[tr], 0.99)
+INDICATORS = [  # name, test, ledger fields, flag, typologies it points to, model feature that carries it
+    ("Fan-out", "Sender paid 4+ new payees in the last 24h", ["Sender", "Receiver", "Timestamp"],
+     Fv("s_new_payees_24h") >= 4, ["FAN-OUT", "SCATTER-GATHER", "BIPARTITE"], "s_new_payees_24h"),
+    ("Fan-in", "Receiver paid by 4+ new payers in the last 24h", ["Sender", "Receiver", "Timestamp"],
+     Fv("r_new_payers_24h") >= 4, ["FAN-IN", "GATHER-SCATTER", "BIPARTITE"], "r_new_payers_24h"),
+    ("Rapid pass-through", "Sender received money in the last 24h", ["Sender", "Timestamp"],
+     secs_in <= DAY, ["STACK", "CYCLE", "SCATTER-GATHER", "GATHER-SCATTER", "RANDOM"], "s_secs_since_prev_in"),
+    ("Pass-through account", "Sender's 72h outflows within 0.5-2x inflows, 2+ each", ["Sender", "Timestamp"],
+     (s_in72 >= 2) & (s_out72 >= 2) & (s_out72 <= 2 * s_in72) & (2 * s_out72 >= s_in72), ["STACK", "CYCLE", "RANDOM"],
+     "s_pass_ratio"),
+    ("New payee", "First payment from sender to receiver", ["Sender", "Receiver"], first_v, NAMED, "first_pair"),
+    ("High velocity", "Sender made 5+ payments in the last hour", ["Sender", "Timestamp"],
+     Fv("s_out_1h") >= 5, ["FAN-OUT"], "s_out_1h"),
+    ("Network hub", "Receiver PageRank 10x average or more", ["Sender", "Receiver"],
+     r_pr >= 1, ["FAN-IN", "GATHER-SCATTER"], "r_pagerank"),
+    ("Night-time", "Made between 23:00 and 06:00", ["Timestamp"], (hour_all >= 23) | (hour_all < 6), [], "hour"),
+    ("Large amount", "Top 1% of amounts (USD)", ["Amount", "Currency"], log_amt >= big_amt, [], "log_amount_usd"),
+    ("Unusual for sender", "10x the sender's average payment, 3+ earlier payments", ["Amount", "Currency", "Sender"],
+     (s_cnt >= 3) & (log_amt - s_avg >= 1), [], "s_amt_vs_usual"),
+    ("Dormant reactivation", "Sender idle 3+ days before this payment", ["Sender", "Timestamp"],
+     secs_out >= 3 * DAY, [], "s_secs_since_prev_out"),
+    ("Cross-currency", "Paid and received currencies differ", ["Currency"], Fv("cross_currency") == 1, [], "cross_currency"),
+    ("Cross-bank", "Sender and receiver at different banks", ["Bank"], Fv("same_bank") == 0, [], "same_bank"),
+]
+IND = np.vstack([i[3] for i in INDICATORS]).T.astype(bool)
+IND_NAMES = [i[0] for i in INDICATORS]
+
+def ground_text(name, i):
+    if name == "Fan-out": return f"Sender paid {Fv('s_new_payees_24h')[i]:.0f} new payees in the 24h before"
+    if name == "Fan-in": return f"Receiver was paid by {Fv('r_new_payers_24h')[i]:.0f} new payers in the 24h before"
+    if name == "Rapid pass-through": return f"Sender received money {dur(secs_in[i])} before paying out"
+    if name == "Pass-through account": return f"Sender moved {s_out72[i]:.0f} payments out and {s_in72[i]:.0f} in over 72h"
+    if name == "New payee": return "First payment from this sender to this receiver"
+    if name == "High velocity": return f"Sender made {Fv('s_out_1h')[i]:.0f} payments in the hour before"
+    if name == "Network hub": return f"Receiver is a network hub ({10 ** r_pr[i]:.0f}x average PageRank)"
+    if name == "Night-time": return f"Made at {df.at[i, 'ts']:%H:%M}"
+    if name == "Large amount": return f"${amt_usd[i]:,.0f}, in the top 1% of amounts"
+    if name == "Unusual for sender": return f"{10 ** (log_amt[i] - s_avg[i]):.0f}x the sender's average payment"
+    if name == "Dormant reactivation": return f"Sender idle {dur(secs_out[i])} before this payment"
+    if name == "Cross-currency": return f"Paid in {df.at[i, 'cur_paid']}, received in {df.at[i, 'cur_recv']}"
+    if name == "Cross-bank": return "Sender and receiver at different banks"
+    return name
+
+
+TYP_SIGNS = {ty: {i[0] for i in INDICATORS if ty in i[4]} - {"New payee"} for ty in NAMED}
+
+BUDGETS = [5, 10, 20, 30, 50, 75, 100, 150, 200, 300, 400, 500, 750, 1000, 1500, 2000, 3000]
+
+
 # ----------------------------------------------------------------------------- version timeline
 # One progression from the launch version. Each test day, once its labels are in:
 #   1. scheduled retrain: the live recipe on the 4 days before that day. Data is assumed clean, so it always goes live;
@@ -669,16 +730,18 @@ if LIVE:
         rows = dates == d
         s_ = m.proba(rows)
         yy = y[rows]
-        worst = (0.0, "")
+        worst, every = (0.0, ""), []
         for j, c in enumerate(m.cols):
             if c in CAT or c in CALENDAR:
                 continue
             ref, cur = m.raw[m.train, j], m.raw[rows, j]
             ref, cur = ref[~np.isnan(ref)], cur[~np.isnan(cur)]
             if len(ref) and len(cur):
-                worst = max(worst, (psi(ref, cur), LABEL[c]))
+                v = psi(ref, cur)
+                every.append((c, v))
+                worst = max(worst, (v, LABEL[c]))
         return dict(pr_auc=average_precision_score(yy, s_), caught=int(yy[np.argsort(-s_, kind="stable")[:budget]].sum()),
-                    psi=worst[0], psi_feature=worst[1])
+                    psi=worst[0], psi_feature=worst[1], psi_all=every)
 
     def importance(m, d):
         """Mean |contribution| of each feature on a fixed sample of day d, largest first."""
@@ -740,13 +803,27 @@ if LIVE:
         return decision == "Adopted", c, imp
 
     todo, day_rows = list(CHANGES), []
+    live_p, cut, record, live_ref = np.full(n, np.nan), {}, {}, va
+
+    def kth(scores, k):
+        s_ = np.sort(scores)[::-1]
+        return s_[min(max(int(k), 1), len(s_)) - 1]
     for d in test_days:
         a = day_stats(live, d)   # the morning: the live model scores the day
         a_imp = importance(live, d)
         b = a if frozen is live else day_stats(frozen, d)
         day_rows.append({"date": d, "live_version": live_ver, "transactions": int((dates == d).sum()),
                          "laundering": int(y[dates == d].sum()), "budget": budget,
-                         **{f"live_{k_}": v for k_, v in a.items()}, **{f"frozen_{k_}": v for k_, v in b.items()}})
+                         **{f"live_{k_}": v for k_, v in a.items() if k_ != "psi_all"},
+                         **{f"frozen_{k_}": v for k_, v in b.items() if k_ != "psi_all"}})
+        # the live record: every transfer of the day scored by the model live that morning, with that model's cut-off
+        # for each budget set on the days it was last assessed on (validation for v1.0, its assessment day after that)
+        rd = dates == d
+        live_p[rd] = live.proba(rd)
+        ref_p = live.proba(live_ref)
+        n_ref = len(np.unique(dates[live_ref]))
+        cut[d] = {b_: kth(ref_p, b_ * n_ref) for b_ in BUDGETS}
+        record[d] = dict(model=live, version=live_ver, ref_scores=ref_p, psi_all=a["psi_all"])
         log("day", d, live_ver, a, "never changed", b)
         k = days.index(d)
         tdays = days[k - WINDOW_DAYS:k]
@@ -761,7 +838,7 @@ if LIVE:
             why += f" The live model's drift was at breach ({a['psi_feature']} PSI {a['psi']:.2f})."
         m = fit(rc, rows)
         _, c, imp = judge("Data refresh", ver, rc, m, d, a, a_imp, f"Retrained on {tdays[0]} to {tdays[-1]}", why)
-        live, live_rc, live_ver, a, a_imp = m, rc, ver, c, imp
+        live, live_rc, live_ver, a, a_imp, live_ref = m, rc, ver, c, imp, dates == d
         # 2. model change: the next one on the list, on top of the live recipe, same days
         if not todo:
             continue
@@ -782,8 +859,171 @@ if LIVE:
         m = fit(rc, rows)
         ok, c, imp = judge("Model change", ver, rc, m, d, a, a_imp, change, why, gain, search)
         if ok:
-            live, live_rc, live_ver, a, a_imp = m, rc, ver, c, imp
+            live, live_rc, live_ver, a, a_imp, live_ref = m, rc, ver, c, imp, dates == d
         del m
+
+    # ---- the live record, evaluated the way the launch was
+    n_va = len(valid_days)
+    launch_kpi = json.load(open(RESULTS / "dashboard" / "kpis.json"))["rows"][0]
+
+    def live_flags(b_):
+        f_ = np.zeros(n, bool)
+        for d_ in test_days:
+            rd_ = dates == d_
+            f_[rd_] = live_p[rd_] >= cut[d_][b_]
+        return f_
+
+    def outcome(flag, m_):
+        yy, fl = y[m_], flag[m_]
+        tp = int((fl & (yy == 1)).sum()); fp = int((fl & (yy == 0)).sum()); fn = int((~fl & (yy == 1)).sum())
+        return dict(alerts=int(fl.sum()), tp=tp, fp=fp, fn=fn, tn=int(len(yy) - tp - fp - fn),
+                    precision=tp / (tp + fp) if tp + fp else None, recall=tp / (tp + fn) if tp + fn else None)
+
+    op_rows = []
+    for b_ in BUDGETS:
+        for meth, fl in (("model", live_flags(b_)), ("rules", rule_score >= kth(rule_score[va], b_ * n_va))):
+            r_ = outcome(fl, te)
+            op_rows.append({"method": meth, "budget_per_day": b_,
+                            "test_alerts_per_day": r_["alerts"] / len(test_days), "test_alerts": r_["alerts"],
+                            "precision": r_["precision"], "recall": r_["recall"], "caught": r_["tp"], "missed": r_["fn"],
+                            "false_alarms": r_["fp"]})
+    write_dataset("live_operating_points", op_rows, "The live record (each test day scored by the model live that morning, "
+                  "with that model's cut-off set on the days it was last assessed on) at each daily budget, and the baseline "
+                  "rules with their cut-off set on validation.")
+    flag_l = live_flags(budget)
+    flag_rl = rule_score >= kth(rule_score[va], budget * n_va)
+    ol = outcome(flag_l, te)
+    kpi_l = dict(launch_kpi)
+    kpi_l.update({"model_alerts": ol["alerts"], "model_alerts_per_day": ol["alerts"] / len(test_days),
+                  "model_precision": ol["precision"], "model_recall": ol["recall"], "model_caught": ol["tp"],
+                  "model_missed": ol["fn"], "model_false_alarms": ol["fp"], "model_true_negatives": ol["tn"],
+                  "model_pr_auc": average_precision_score(y[te], live_p[te]), "model_roc_auc": roc_auc_score(y[te], live_p[te]),
+                  "launch_pr_auc": launch_kpi["model_pr_auc"], "live_versions": [record[d_]["version"] for d_ in test_days],
+                  "current_version": live_ver})
+    write_dataset("live_kpis", [kpi_l], "Headline numbers for the live record at the default budget; baseline rules as at launch.")
+    log("live record", {k_: kpi_l[k_] for k_ in ("model_alerts_per_day", "model_recall", "model_precision", "model_pr_auc")})
+
+    daily_l, drift_l = [], []
+    for d_ in test_days:
+        rd_ = dates == d_
+        yy, fm_, fr_ = y[rd_], flag_l[rd_], flag_rl[rd_]
+        tp = int((fm_ & (yy == 1)).sum())
+        daily_l.append({"date": d_, "period": "Test (live)", "version": record[d_]["version"], "transactions": int(rd_.sum()),
+                        "laundering": int(yy.sum()), "model_alerts": int(fm_.sum()), "model_caught": tp,
+                        "model_precision": tp / fm_.sum() if fm_.sum() else None, "model_recall": tp / yy.sum() if yy.sum() else None,
+                        "rules_alerts": int(fr_.sum()), "rules_recall": int((fr_ & (yy == 1)).sum()) / yy.sum() if yy.sum() else None,
+                        "score_psi": psi(record[d_]["ref_scores"], live_p[rd_])})
+        drift_l += [{"date": d_, "feature": c_, "label": LABEL[c_], "psi": v_, "version": record[d_]["version"]}
+                    for c_, v_ in record[d_]["psi_all"]]
+    write_dataset("live_daily", daily_l, "Live record per test day: the model live that morning, volume, alerts, detection, and "
+                  "drift of its scores against the days its cut-off was set on.")
+    write_dataset("live_feature_drift", drift_l, "Live record: PSI of each numeric feature per test day, against the training days "
+                  "of the model live that morning.")
+    pt_, yt_ = live_p[te], y[te]
+    edges = np.array([0, 0.001, 0.01, 0.05, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0 + 1e-9])
+    idx_ = np.clip(np.searchsorted(edges, pt_, side="right") - 1, 0, len(edges) - 2)
+    cal_l = [{"bin": f"{edges[b_]:g} to {min(edges[b_ + 1], 1):g}", "mean_predicted": pt_[idx_ == b_].mean(),
+              "observed_rate": yt_[idx_ == b_].mean(), "n": int((idx_ == b_).sum()), "laundering": int(yt_[idx_ == b_].sum())}
+             for b_ in range(len(edges) - 1) if (idx_ == b_).any()]
+    write_dataset("live_calibration", cal_l, "Live record calibration: transfers grouped by predicted probability; mean prediction "
+                  "vs the share that really was laundering.")
+    lab_ = df["typology"].fillna("").to_numpy()
+    typ_l = []
+    for ty in sorted(set(lab_[te & (y == 1)])):
+        m_ = te & (y == 1) & (lab_ == ty)
+        typ_l.append({"typology": ty.replace("UNATTRIBUTED", "Not in a named pattern"), "laundering_txns": int(m_.sum()),
+                      "model_caught": int((m_ & flag_l).sum()), "model_recall": (m_ & flag_l).sum() / m_.sum(),
+                      "rules_caught": int((m_ & flag_rl).sum()), "rules_recall": (m_ & flag_rl).sum() / m_.sum()})
+    typ_l.sort(key=lambda r_: -r_["laundering_txns"])
+    write_dataset("live_typology_coverage", typ_l, "Live record: test laundering by typology and how many each method flags at the default budget.")
+    seg_l = []
+    for dim, col in {"Payment format": df["fmt"].astype(str).to_numpy(),
+                     "Bank": np.where(df["from_bank"] == df["to_bank"], "Same bank", "Cross bank"),
+                     "Currency": np.where(df["cur_paid"] != df["cur_recv"], "Cross-currency", "Single currency")}.items():
+        for segv in sorted(set(col[te])):
+            m_ = te & (col == segv)
+            yy, fm_ = y[m_], flag_l[m_]
+            tp = int((fm_ & (yy == 1)).sum())
+            seg_l.append({"dimension": dim, "segment": segv, "transactions": int(m_.sum()), "laundering": int(yy.sum()),
+                          "alerts": int(fm_.sum()), "caught": tp, "precision": tp / fm_.sum() if fm_.sum() else None,
+                          "recall": tp / yy.sum() if yy.sum() else None})
+    write_dataset("live_segments", seg_l, "Live record performance by segment at the default budget.")
+
+    # the current model's explanations: SHAP on 20,000 transfers of the last test day (not in its training days)
+    rng_ = np.random.default_rng(SEED)
+    last = np.flatnonzero(dates == test_days[-1])
+    smp = np.sort(rng_.choice(last, size=min(20000, len(last)), replace=False))
+    phi_, _ = live.contrib(smp)
+    mabs = np.abs(phi_).mean(axis=0)
+    order_ = np.argsort(-mabs)
+    glob_l = [{"feature": live.cols[j], "label": LABEL[live.cols[j]], "group": GROUP.get(live.cols[j], "Velocity"),
+               "mean_abs_shap": float(mabs[j]), "rank": r_ + 1} for r_, j in enumerate(order_)]
+    write_dataset("live_shap_global", glob_l, f"Feature importance of the current model {live_ver}: mean |SHAP value| (log-odds) "
+                  f"over 20,000 transfers of {test_days[-1]}.")
+    sub_ = rng_.choice(len(smp), size=min(400, len(smp)), replace=False)
+    pts_l = []
+    for j in order_[:8]:
+        vals = live.raw[smp[sub_], j].astype(float)
+        rk_ = pd.Series(vals).rank(pct=True).to_numpy()
+        pts_l += [{"feature": live.cols[j], "label": LABEL[live.cols[j]], "value_pct": None if np.isnan(vals[k_]) else rk_[k_],
+                   "shap": float(phi_[sub_[k_], j])} for k_ in range(len(sub_))]
+    write_dataset("live_shap_points", pts_l, f"Beeswarm data for the current model {live_ver}: per top-8 feature, 400 transfers' "
+                  "SHAP value and the feature value's percentile.")
+
+    # alert queue: a random 60 of the live record's alerts, each explained by the model live on its day
+    al = np.where(te & flag_l)[0]
+    q_idx = rng_.choice(al, size=min(60, len(al)), replace=False)
+    q_idx = q_idx[np.argsort(-live_p[q_idx])]
+    day_sorted = {d_: np.sort(live_p[dates == d_]) for d_ in test_days}
+    phi_q = {}
+    for d_ in test_days:
+        ii_ = q_idx[dates[q_idx] == d_]
+        if len(ii_):
+            ph_, bs_ = record[d_]["model"].contrib(ii_)
+            for k_, ii in enumerate(ii_):
+                phi_q[ii] = (ph_[k_], bs_)
+
+    def raw_value(mod, ii, j):
+        c_ = mod.cols[j]
+        if c_ in CAT:
+            return F[c_].iloc[ii]
+        v_ = float(mod.raw[ii, j])
+        return float("nan") if np.isnan(v_) else v_
+
+    queue_l, local_l = [], []
+    for n_, ii in enumerate(q_idx):
+        aid = f"A-{n_ + 1:03d}"
+        d_ = dates[ii]
+        mod = record[d_]["model"]
+        ph, base = phi_q[ii]
+        trig = [IND_NAMES[j] for j in np.where(IND[ii])[0]]
+        match = sorted(((ty, len(TYP_SIGNS[ty] & set(trig)) / len(TYP_SIGNS[ty])) for ty in NAMED if TYP_SIGNS[ty]),
+                       key=lambda z: -z[1])
+        reasons = [reason(mod.cols[j], raw_value(mod, ii, j), {"amount_usd": amt_usd[ii]}) for j in np.argsort(-ph) if ph[j] > 0][:3]
+        queue_l.append({"alert_id": aid, "time": df.at[ii, "ts"].strftime("%Y-%m-%d %H:%M"), "version": record[d_]["version"],
+                        "sender": f"{df.at[ii, 'from_bank']}-{df.at[ii, 'from_acct'][:4]}…",
+                        "receiver": f"{df.at[ii, 'to_bank']}-{df.at[ii, 'to_acct'][:4]}…",
+                        "amount_usd": amt_usd[ii], "payment_currency": df.at[ii, "cur_paid"], "format": df.at[ii, "fmt"],
+                        "score": live_p[ii], "outcome": "Laundering" if y[ii] == 1 else "Not laundering",
+                        "typology": (df.at[ii, "typology"] if isinstance(df.at[ii, "typology"], str) else "—"),
+                        "reason_1": reasons[0] if len(reasons) > 0 else "", "reason_2": reasons[1] if len(reasons) > 1 else "",
+                        "reason_3": reasons[2] if len(reasons) > 2 else "",
+                        "indicators": trig, "grounds": [ground_text(nm, ii) for nm in trig],
+                        "consistent_with": [ty for ty, sc in match[:2] if sc > 0],
+                        "top_pct": 1 - np.searchsorted(day_sorted[d_], live_p[ii], side="left") / len(day_sorted[d_])})
+        order_l = np.argsort(-np.abs(ph))[:8]
+        for rnk, j in enumerate(order_l):
+            c_ = mod.cols[j]
+            v_ = raw_value(mod, ii, j)
+            vtxt = str(v_) if c_ in CAT else ("missing" if math.isnan(v_) else f"{v_:,.3g}")
+            local_l.append({"alert_id": aid, "rank": rnk + 1, "feature": c_, "label": LABEL[c_], "value": vtxt,
+                            "shap": float(ph[j]), "base_value": float(base), "score_logit": float(base + ph.sum())})
+        local_l.append({"alert_id": aid, "rank": 9, "feature": "other", "label": "All other features", "value": "",
+                        "shap": float(ph.sum() - ph[order_l].sum()), "base_value": float(base), "score_logit": float(base + ph.sum())})
+    write_dataset("live_alert_queue", queue_l, "A random 60 of the live record's alerts at the default budget, each explained by "
+                  "the model live on its day: top 3 SHAP reasons, red flags (grounds for suspicion), matching typologies.")
+    write_dataset("live_shap_local", local_l, "Per alert in the live queue: the 8 largest SHAP contributions of the model live "
+                  "that day, plus 'all other features'.")
 
     write_dataset("versions", steps, "Every version in order: the launch, then each test day a scheduled retrain (always promoted, "
                   "with what it changed) and one model change, judged on that day against the live model. Importance: mean "
@@ -811,7 +1051,12 @@ if LIVE:
     L += [f"- {r['date']}: live {r['live_version']} PR-AUC {r['live_pr_auc']:.3f}, caught {r['live_caught']} of {r['laundering']}, "
           f"max PSI {r['live_psi']:.2f}; v1.0 never changed PR-AUC {r['frozen_pr_auc']:.3f}, caught {r['frozen_caught']}, "
           f"max PSI {r['frozen_psi']:.2f}." for r in day_rows]
-    L += ["", f"- Live at the end: {live_ver}.", "", "## Limits", "",
+    L += ["", f"- Live at the end: {live_ver}.", "", f"## Live record (top {budget} a day)", "",
+          f"- Each test day scored by the model live that morning ({', '.join(kpi_l['live_versions'])}), with that model's cut-off "
+          "set on the days it was last assessed on.",
+          f"- {kpi_l['model_alerts_per_day']:.0f} alerts a day, {kpi_l['model_recall']:.0%} of laundering detected, "
+          f"{kpi_l['model_precision']:.0%} of alerts laundering, PR-AUC {kpi_l['model_pr_auc']:.3f} "
+          f"(v1.0 unchanged {kpi_l['launch_pr_auc']:.3f}).", "", "## Limits", "",
           "- Each model-change decision rests on one day (about 500 laundering transfers): this shows the process, not that it is stable.",
           "- Labels are assumed to arrive, clean, before the next step. In a bank, investigation outcomes take weeks.",
           "- Here a model change is judged by two checks on one day. In a bank it would get the full validation that v1.0 had "
@@ -820,7 +1065,9 @@ if LIVE:
     (OUT / "report.md").write_text(report)
     (RESULTS / "reports").mkdir(exist_ok=True)
     (RESULTS / "reports" / f"{RUN_ID}.md").write_text(report)
-    for name in ("versions", "version_days"):
+    for name in ("versions", "version_days", "live_operating_points", "live_kpis", "live_daily", "live_feature_drift",
+                 "live_calibration", "live_typology_coverage", "live_segments", "live_shap_global", "live_shap_points",
+                 "live_alert_queue", "live_shap_local"):
         shutil.copy(OUT / f"{name}.json", RESULTS / "dashboard" / f"{name}.json")
     log("done", RUN_ID, "live", live_ver)
     raise SystemExit(0)
@@ -844,7 +1091,6 @@ log("AP/AUC", ap)
 # ----------------------------------------------------------------------------- operating points
 days_va = df.loc[va, "date"].nunique()
 days_te = df.loc[te, "date"].nunique()
-BUDGETS = [5, 10, 20, 30, 50, 75, 100, 150, 200, 300, 400, 500, 750, 1000, 1500, 2000, 3000]
 
 
 def thr_for_budget(score_va, budget):
@@ -942,44 +1188,6 @@ for r in daily:
     r["score_psi_band"] = band(r["score_psi"])
 write_dataset("daily", daily, "Per validation and test day: volume, laundering, alerts, precision, recall, and drift (PSI) of the model score vs the validation period.")
 
-# ----------------------------------------------------------------------------- indicators: typology -> red flag -> ledger fields
-# Red flags from typology guidance, each written as a yes/no test on the ledger. Evidence is measured on the
-# training days (analysis) and checked again on the test days.
-NAMED = ["FAN-OUT", "FAN-IN", "GATHER-SCATTER", "SCATTER-GATHER", "STACK", "CYCLE", "BIPARTITE", "RANDOM"]
-s_out72 = count_events(S, t, S, t, 3 * DAY)
-s_in72 = count_events(R, t, S, t, 3 * DAY)
-s_cnt = count_events(S, t, S, t)
-s_avg = sum_events(S, t, log_amt, S, t) / np.maximum(s_cnt, 1)
-secs_in = np.nan_to_num(Fv("s_secs_since_prev_in"), nan=np.inf)
-secs_out = np.nan_to_num(Fv("s_secs_since_prev_out"), nan=0.0)
-r_pr = np.nan_to_num(pr_log[R], nan=-np.inf)
-big_amt = np.quantile(log_amt[tr], 0.99)
-INDICATORS = [  # name, test, ledger fields, flag, typologies it points to, model feature that carries it
-    ("Fan-out", "Sender paid 4+ new payees in the last 24h", ["Sender", "Receiver", "Timestamp"],
-     Fv("s_new_payees_24h") >= 4, ["FAN-OUT", "SCATTER-GATHER", "BIPARTITE"], "s_new_payees_24h"),
-    ("Fan-in", "Receiver paid by 4+ new payers in the last 24h", ["Sender", "Receiver", "Timestamp"],
-     Fv("r_new_payers_24h") >= 4, ["FAN-IN", "GATHER-SCATTER", "BIPARTITE"], "r_new_payers_24h"),
-    ("Rapid pass-through", "Sender received money in the last 24h", ["Sender", "Timestamp"],
-     secs_in <= DAY, ["STACK", "CYCLE", "SCATTER-GATHER", "GATHER-SCATTER", "RANDOM"], "s_secs_since_prev_in"),
-    ("Pass-through account", "Sender's 72h outflows within 0.5-2x inflows, 2+ each", ["Sender", "Timestamp"],
-     (s_in72 >= 2) & (s_out72 >= 2) & (s_out72 <= 2 * s_in72) & (2 * s_out72 >= s_in72), ["STACK", "CYCLE", "RANDOM"],
-     "s_pass_ratio"),
-    ("New payee", "First payment from sender to receiver", ["Sender", "Receiver"], first_v, NAMED, "first_pair"),
-    ("High velocity", "Sender made 5+ payments in the last hour", ["Sender", "Timestamp"],
-     Fv("s_out_1h") >= 5, ["FAN-OUT"], "s_out_1h"),
-    ("Network hub", "Receiver PageRank 10x average or more", ["Sender", "Receiver"],
-     r_pr >= 1, ["FAN-IN", "GATHER-SCATTER"], "r_pagerank"),
-    ("Night-time", "Made between 23:00 and 06:00", ["Timestamp"], (hour_all >= 23) | (hour_all < 6), [], "hour"),
-    ("Large amount", "Top 1% of amounts (USD)", ["Amount", "Currency"], log_amt >= big_amt, [], "log_amount_usd"),
-    ("Unusual for sender", "10x the sender's average payment, 3+ earlier payments", ["Amount", "Currency", "Sender"],
-     (s_cnt >= 3) & (log_amt - s_avg >= 1), [], "s_amt_vs_usual"),
-    ("Dormant reactivation", "Sender idle 3+ days before this payment", ["Sender", "Timestamp"],
-     secs_out >= 3 * DAY, [], "s_secs_since_prev_out"),
-    ("Cross-currency", "Paid and received currencies differ", ["Currency"], Fv("cross_currency") == 1, [], "cross_currency"),
-    ("Cross-bank", "Sender and receiver at different banks", ["Bank"], Fv("same_bank") == 0, [], "same_bank"),
-]
-IND = np.vstack([i[3] for i in INDICATORS]).T.astype(bool)
-IND_NAMES = [i[0] for i in INDICATORS]
 ind_rows = []
 for j, (name, logic, fields, hit, typs, feat) in enumerate(INDICATORS):
     row = {"indicator": name, "logic": logic, "fields": ", ".join(fields), "typologies": ", ".join(typs) or "General",
@@ -1021,24 +1229,6 @@ for h_ in range(24):
 write_dataset("hourly", hourly, "Training days: laundering rate by hour of day, the evidence behind the night-time indicator.")
 
 
-def ground_text(name, i):
-    if name == "Fan-out": return f"Sender paid {Fv('s_new_payees_24h')[i]:.0f} new payees in the 24h before"
-    if name == "Fan-in": return f"Receiver was paid by {Fv('r_new_payers_24h')[i]:.0f} new payers in the 24h before"
-    if name == "Rapid pass-through": return f"Sender received money {dur(secs_in[i])} before paying out"
-    if name == "Pass-through account": return f"Sender moved {s_out72[i]:.0f} payments out and {s_in72[i]:.0f} in over 72h"
-    if name == "New payee": return "First payment from this sender to this receiver"
-    if name == "High velocity": return f"Sender made {Fv('s_out_1h')[i]:.0f} payments in the hour before"
-    if name == "Network hub": return f"Receiver is a network hub ({10 ** r_pr[i]:.0f}x average PageRank)"
-    if name == "Night-time": return f"Made at {df.at[i, 'ts']:%H:%M}"
-    if name == "Large amount": return f"${amt_usd[i]:,.0f}, in the top 1% of amounts"
-    if name == "Unusual for sender": return f"{10 ** (log_amt[i] - s_avg[i]):.0f}x the sender's average payment"
-    if name == "Dormant reactivation": return f"Sender idle {dur(secs_out[i])} before this payment"
-    if name == "Cross-currency": return f"Paid in {df.at[i, 'cur_paid']}, received in {df.at[i, 'cur_recv']}"
-    if name == "Cross-bank": return "Sender and receiver at different banks"
-    return name
-
-
-TYP_SIGNS = {ty: {i[0] for i in INDICATORS if ty in i[4]} - {"New payee"} for ty in NAMED}
 day_scores = {d: np.sort(p[(df["date"] == d).to_numpy()]) for d in test_days}
 
 # ----------------------------------------------------------------------------- SHAP (exact for both model types)

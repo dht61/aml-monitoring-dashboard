@@ -54,6 +54,22 @@ A model changes in two ways, and the versions are shown as one story that mixes 
     on, against the live model.
   - The live model then scores the next day.
 
+## Live record and launch evaluation
+
+The result tabs show the **live record**: each test day scored by the model that was live that morning (v1.0 on
+8 Sep, v1.0.1 on 9 Sep, v1.0.2 on 10 Sep), evaluated in full, the way v1.0 was evaluated at launch: every budget,
+the baseline rules at the same budget, calibration, drift, coverage by typology and payment format, and an alert
+queue explained by the model live on each alert's day. Key risk drivers and the explainability charts show the
+current model (the last one promoted).
+
+- Each live model's cut-off is set on the days it was last assessed on (validation for v1.0, then each retrain's
+  assessment day) to give the budget there, and applied unchanged to the next day. The baseline rules keep their
+  cut-off from validation.
+- The launch evaluation of v1.0 stays the evidence for the launch decisions: the threshold decision (validation F1)
+  and the validation test register.
+- Why: the dashboard should show the current state of the system, and the live record is what investigators would
+  actually have received. The current model has no later day to run on, because the data ends on 10 Sep.
+
 ## Shared elements
 
 - **Alert budget (sidebar, top):** how many alerts a day investigators can work.
@@ -69,9 +85,9 @@ A model changes in two ways, and the versions are shown as one story that mixes 
 - **Specification (sidebar):** the data, each part of the split (dates, transfers, laundering), the model (type,
   features, trees), the versions (launch and live), the baseline and the explainability method.
   - Why: the facts every number on the dashboard rests on, in one place, visible from every tab.
-- **Scope line:** under the tab bar on Overview, Insights and Alerts: results for v1.0 at launch, the test period
-  and the budget.
-  - Why: those three tabs show v1.0's full validation. The versions after it are on the Documentation tab.
+- **Scope line:** under the tab bar on Overview, Insights and Alerts: the live record's period, the models live on
+  each day, the current model and the budget.
+  - Why: every number on those tabs depends on these.
 - **Five tabs:** Introduction, Overview, Insights, Alerts and Documentation.
   - Why: one subject per tab. The Introduction tells the story in brief; the other four hold the evidence.
 
@@ -118,7 +134,7 @@ Every card has a Details link to the page that explains it.
     Counts over 100,000 are abbreviated (1.34M) so every card lines up.
   - Why: the confusion matrix in plain words. It is the trade-off behind the four headline numbers.
   - Details: Alerts.
-- **Key risk drivers:** the six most important features over 20,000 test transfers. Importance is the average size
+- **Key risk drivers:** the current model's six most important features over 20,000 transfers. Importance is the average size
   of each feature's SHAP contribution: SHAP explains each transfer, and averaging over many gives importance.
   - Why: a first look at what the model relies on.
   - Details: Documentation, under Explainability.
@@ -243,7 +259,7 @@ rules it is compared with.
     - Typology coverage: every laundering pattern is detected at 30%+.
     - Within capacity: test alerts a day within 20% of the budget.
     - The cut-offs are illustrative. In a bank they would be agreed with model risk.
-  - **Monitoring checks:** what would run every day in production, as a full-width table: check, what it monitors,
+  - **Monitoring checks:** what would run every day in production, run on the live record, as a full-width table: check, what it monitors,
     value, detail, warning and breach limits, and status.
     - PR-AUC and detection rate: a fall from validation.
     - Peak alert volume: the busiest day over the budget.
@@ -252,7 +268,7 @@ rules it is compared with.
     - Calibration gap.
     - Data quality: warnings from the checks run before modelling.
     - Unproductive rules: rules that caught nothing. A finding about the rules, not the model.
-- **Feature importance:** the average SHAP effect of each feature over 20,000 test transfers, coloured by group
+- **Feature importance:** the current model's average SHAP effect of each feature over 20,000 transfers, coloured by group
   (transaction, velocity, graph).
   - Why: global explanation. It shows which kinds of evidence the model uses.
 - **SHAP summary (beeswarm):** one dot per transfer for each top feature. Position is the push on the score and
