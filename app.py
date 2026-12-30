@@ -46,10 +46,12 @@ st.markdown(
 <style>
 .block-container { padding-top: 2.2rem; }
 .fc-grid { display: grid; gap: 8px; }
-.fc-cm { grid-template-columns: 78px 1fr 1fr; grid-template-rows: auto 1fr 1fr; font-variant-numeric: tabular-nums; }
+.fc-cm { grid-template-columns: 78px 1fr 1fr; grid-template-rows: auto 1fr 1fr; height: 320px; font-variant-numeric: tabular-nums; }
 .fc-cm .h { font-size: 0.8rem; font-weight: 600; color: #52514e; padding-left: 16px; }
 .fc-cm .rh { font-size: 0.8rem; font-weight: 600; color: #52514e; align-self: center; text-align: right; padding-right: 4px; }
-.fc-cm .c { border: 1px solid #e3e2dc; border-left: 4px solid #a3a29c; border-radius: 6px; padding: 8px 12px; background: #fff; }
+.fc-cm .c { border: 1px solid #e3e2dc; border-left: 4px solid #a3a29c; border-radius: 6px; padding: 8px 12px; background: #fff;
+             display: flex; flex-direction: column; justify-content: center; }
+div[class*="st-key-go_"] { margin-top: auto; }
 .fc-cm .c.ok { border-left-color: #2a78d6; }
 .fc-cm .n { font-size: 0.85rem; font-weight: 600; }
 .fc-cm .v { font-size: 1.3rem; line-height: 1.25; }
@@ -636,11 +638,9 @@ def overview() -> None:
                   f"Baseline rules {kpis.rules_pr_auc:.3f}; random ranking {kpis.baseline_pr_auc:.4f}."),
     ])
     a, b = st.columns([1.3, 1])
-    with panel(a, "Detection rate by budget", "Test days · model and baseline rules · dashed line = selected budget",
-               ("Insights", "performance")):
+    with panel(a, "Detection rate by budget", "Test days · dashed line = selected budget", ("Insights", "performance")):
         show(budget_chart("recall", budget, 320), "ov_recall")
-    with panel(b, "Alert outcomes", f"Test days combined · {budget:,} alerts per day · blue = correct outcome",
-               ("Alerts", "alerts")):
+    with panel(b, "Alert outcomes", "Test days combined · blue = correct outcome", ("Alerts", "alerts")):
         outcomes_grid()
     a, b, c3 = st.columns(3)
     with panel(a, "Key risk drivers", "Mean absolute SHAP value over 20,000 test transfers", ("Documentation", "explain")):
