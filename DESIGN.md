@@ -126,8 +126,13 @@ Every card has a Details link to the page that explains it.
   - Why: shows at a glance that the model is changed deliberately, one step at a time, and that a candidate is
     only promoted when it meets the criteria.
   - Details: Documentation, under Versions.
-- **Status:** failed validation tests and any monitoring check at warning or breach.
-  - Why: exceptions only. A reviewer sees what needs attention without reading every check.
+- **Status:** failed validation tests and any monitoring check at warning or breach, as a list. Each finding gives
+  its name and outcome, one line on what it means, and its result. A failed test is not repeated as a monitoring
+  warning (calibration appears once).
+  - Why: exceptions only, each explained where it is shown. A reviewer sees what needs attention, and why it
+    matters, without opening another tab.
+- **Row heights:** the charts in each Overview row are sized to match the card beside them, and every Details
+  button sits at the bottom of its card, so cards and buttons line up across a row.
   - Details: Insights.
 
 ## Insights
@@ -148,7 +153,8 @@ How well the model ranks, whether its scores can be trusted, and the evidence be
   the one with the best F1.
   - Why: the threshold is a decision, and this is the evidence behind it. It was chosen on validation, never on
     test.
-- **Validation tests:** the test register. Each test has a criterion set before the run, and passes or fails.
+- **Validation tests:** the test register, as a full-width table: test, purpose (what it shows), criterion (set
+  before the run), result and outcome. Run once on v1.0 before launch.
   - Out-of-time performance: test PR-AUC at least 90% of validation. Checks it generalises.
   - Beats current rules: higher PR-AUC and detection at the same budget. The benchmark.
   - Sampling uncertainty: the bootstrap 95% range of test PR-AUC is narrower than 0.10. Checks the result isn't
@@ -161,7 +167,8 @@ How well the model ranks, whether its scores can be trusted, and the evidence be
   - Typology coverage: every laundering pattern is detected at 30%+.
   - Within capacity: test alerts a day within 20% of the budget.
   - The cut-offs are illustrative. In a bank they would be agreed with model risk.
-- **Monitoring checks:** what would run every day in production, each with a warning and a breach limit.
+- **Monitoring checks:** what would run every day in production, as a full-width table: check, what it monitors,
+  value, detail, warning and breach limits, and status.
   - PR-AUC and detection rate: a fall from validation.
   - Peak alert volume: the busiest day over the budget.
   - Score PSI: a shift in the score distribution.

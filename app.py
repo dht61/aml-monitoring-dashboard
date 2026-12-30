@@ -52,11 +52,18 @@ st.markdown(
 .fc-cm .c { border: 1px solid #e3e2dc; border-left: 4px solid #a3a29c; border-radius: 6px; padding: 8px 12px; background: #fff;
              display: flex; flex-direction: column; justify-content: center; }
 div[class*="st-key-go_"] { margin-top: auto; }
+.fc-table { width: 100%; border-collapse: collapse; font-size: 0.84rem; font-variant-numeric: tabular-nums; }
+.fc-table th { text-align: left; font-weight: 600; color: #52514e; border: none; border-bottom: 1px solid #e3e2dc; padding: 6px 12px 6px 0; white-space: nowrap; background: none; }
+.fc-table td { border: none; border-bottom: 1px solid #f0efea; padding: 7px 12px 7px 0; vertical-align: top; }
+.fc-table td.n, .fc-table td.s { font-weight: 600; white-space: nowrap; }
+.fc-find { display: flex; flex-direction: column; gap: 6px; height: 360px; overflow-y: auto; }
+.fc-find .f { border-left: 4px solid; border-radius: 6px; padding: 6px 10px; }
+.fc-find .t { font-size: 0.85rem; font-weight: 600; }
+.fc-find .m, .fc-find .r { font-size: 0.78rem; color: #52514e; }
 .fc-cm .c.ok { border-left-color: #2a78d6; }
 .fc-cm .n { font-size: 0.85rem; font-weight: 600; }
 .fc-cm .v { font-size: 1.3rem; line-height: 1.25; }
 .fc-cm .l, .fc-cm .r { font-size: 0.78rem; color: #52514e; white-space: nowrap; }
-.fc-checks { grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); }
 .fc-chk { border-left: 4px solid; border-radius: 6px; padding: 8px 12px; }
 .fc-chk .n { font-size: 0.85rem; font-weight: 600; }
 .fc-chk .v { font-size: 1.3rem; font-variant-numeric: tabular-nums; }
@@ -250,36 +257,41 @@ def fp_rate(row: pd.Series):
 
 
 def scorecard() -> list[dict]:
+    """Monitoring checks on the test days: value, detail, limits and status (ok / warn / breach)."""
     out = []
-    drop_note = f"Warning at −{LIMITS['drop'][0]:.0%}, breach at −{LIMITS['drop'][1]:.0%} against validation"
-    out.append(dict(check="PR-AUC", value=f"{kpis.model_pr_auc:.3f}", ref=f"validation {kpis.valid_pr_auc:.3f}",
-                    status=grade(1 - kpis.model_pr_auc / kpis.valid_pr_auc, LIMITS["drop"]), note=drop_note))
+    drop = f"Warning at a {LIMITS['drop'][0]:.0%} fall, breach at {LIMITS['drop'][1]:.0%}"
+    psi_lim = f"Warning at {LIMITS['psi'][0]:.2f}, breach at {LIMITS['psi'][1]:.2f}"
+    out.append(dict(check="PR-AUC", value=f"{kpis.model_pr_auc:.3f}", detail=f"Validation {kpis.valid_pr_auc:.3f}", limits=drop,
+                    status=grade(1 - kpis.model_pr_auc / kpis.valid_pr_auc, LIMITS["drop"])))
     m = at_budget("model", DEFAULT_BUDGET)
-    out.append(dict(check="Detection rate", value=pct(m.recall), ref=f"validation {pct(m.valid_recall)}",
-                    status=grade(1 - m.recall / m.valid_recall, LIMITS["drop"]), note=drop_note))
+    out.append(dict(check="Detection rate", value=pct(m.recall), detail=f"Validation {pct(m.valid_recall)}", limits=drop,
+                    status=grade(1 - m.recall / m.valid_recall, LIMITS["drop"])))
     test = daily[daily.period.str.startswith("Test")]
     busy = test.loc[test.model_alerts.idxmax()]
-    out.append(dict(check="Peak alert volume", value=num(busy.model_alerts), ref=f"budget {DEFAULT_BUDGET}",
-                    status=grade(busy.model_alerts / DEFAULT_BUDGET - 1, LIMITS["volume"]),
-                    note=f"{day(busy.date)} · warning at +{LIMITS['volume'][0]:.0%}, breach at +{LIMITS['volume'][1]:.0%}"))
+    out.append(dict(check="Peak alert volume", value=num(busy.model_alerts), detail=f"{day(busy.date)} · budget {DEFAULT_BUDGET}",
+                    limits=f"Warning at +{LIMITS['volume'][0]:.0%}, breach at +{LIMITS['volume'][1]:.0%} over budget",
+                    status=grade(busy.model_alerts / DEFAULT_BUDGET - 1, LIMITS["volume"])))
     sp_ = test.loc[test.score_psi.idxmax()]
-    out.append(dict(check="Score PSI", value=f"{sp_.score_psi:.2f}", ref="",
-                    status=grade(sp_.score_psi, LIMITS["psi"]),
-                    note=f"{day(sp_.date)} · warning at {LIMITS['psi'][0]:.2f}, breach at {LIMITS['psi'][1]:.2f}"))
+    out.append(dict(check="Score PSI", value=f"{sp_.score_psi:.2f}", detail=day(sp_.date), limits=psi_lim,
+                    status=grade(sp_.score_psi, LIMITS["psi"])))
     fd = fdrift.loc[fdrift.psi.idxmax()]
-    out.append(dict(check="Feature PSI", value=f"{fd.psi:.2f}", ref="", status=grade(fd.psi, LIMITS["psi"]),
-                    note=f"{fd.label} · {day(fd.date)}"))
+    out.append(dict(check="Feature PSI", value=f"{fd.psi:.2f}", detail=f"{fd.label} · {day(fd.date)}", limits=psi_lim,
+                    status=grade(fd.psi, LIMITS["psi"])))
     bands = calib[calib.n >= 100].assign(gap=lambda d: (d.mean_predicted - d.observed_rate).abs())
     cb = bands.loc[bands.gap.idxmax()]
-    out.append(dict(check="Calibration gap", value=f"{cb.gap * 100:.1f} pts", ref="", status=grade(cb.gap, LIMITS["calibration"]),
-                    note=f"Score band {cb.bin} · warning at {LIMITS['calibration'][0] * 100:.0f} pts, breach at {LIMITS['calibration'][1] * 100:.0f} pts"))
+    out.append(dict(check="Calibration gap", value=f"{cb.gap * 100:.1f} pts",
+                    detail=f"Score band {cb.bin}: {cb.mean_predicted:.0%} predicted, {cb.observed_rate:.0%} observed",
+                    limits=f"Warning at {LIMITS['calibration'][0] * 100:.0f} pts, breach at {LIMITS['calibration'][1] * 100:.0f} pts",
+                    status=grade(cb.gap, LIMITS["calibration"])))
     warns = dq[dq.status == "warn"]
     names = [DQ_NAMES.get(str(c).split(" (")[0], str(c).split(" (")[0]) for c in warns.check]
-    out.append(dict(check="Data quality", value=str(len(warns)), ref="warnings", status=grade(len(warns), LIMITS["data_checks"]),
-                    note="; ".join(names).capitalize()))
+    out.append(dict(check="Data quality", value=f"{len(warns)} warnings", detail="; ".join(names).capitalize(),
+                    limits=f"Warning at {LIMITS['data_checks'][0]}, breach at {LIMITS['data_checks'][1]}",
+                    status=grade(len(warns), LIMITS["data_checks"])))
     dead = rules[~(rules.test_caught > 0)]
-    out.append(dict(check="Unproductive baseline rules", value=str(len(dead)), ref=f"of {len(rules)}", status=grade(len(dead), LIMITS["dead_rules"]),
-                    note=", ".join(dead.rule)))
+    out.append(dict(check="Unproductive baseline rules", value=f"{len(dead)} of {len(rules)}", detail=", ".join(dead.rule),
+                    limits=f"Warning at {LIMITS['dead_rules'][0]}, breach at {LIMITS['dead_rules'][1]}",
+                    status=grade(len(dead), LIMITS["dead_rules"])))
     return out
 
 
@@ -321,16 +333,6 @@ STATUS_WORD = {"ok": "Within limits", "warn": "Warning", "breach": "Breach"}
 
 def pending() -> None:
     st.info("Appears after the next pipeline run.", icon="⏳")
-
-
-def check_cards(items: list[dict], with_ref: bool = True) -> str:
-    return "".join(
-        f"<div class='fc-chk' style='border-color:{STATUS[c['status']]}; background:{STATUS_TINT[c['status']]}'>"
-        f"<div class='n'><span style='color:{STATUS[c['status']]}'>{ICON[c['status']]}</span> {escape(c['check'])}</div>"
-        f"<div class='v'>{escape(c['value'])} <span class='ref'>{escape(c['ref']) if with_ref else ''}</span></div>"
-        f"<div class='note'>{escape(c['note'])}</div></div>"
-        for c in items
-    )
 
 
 def budget_chart(metric: str, budget: int, height: int) -> go.Figure:
@@ -455,11 +457,63 @@ def outcomes_grid() -> None:
     )
 
 
+TEST_NAME = {"Beats current rules": "Outperforms baseline rules"}
+TEST_INFO = {
+    "Out-of-time performance": "Performance holds on days never used for any modelling decision.",
+    "Beats current rules": "The model outperforms the baseline rules at the same alert budget.",
+    "Sampling uncertainty": "The result is not down to chance: resampling the test days gives a narrow range.",
+    "No leakage": "No feature reveals the label: a model trained on shuffled labels scores at random level.",
+    "Graph features add value": "The network features improve ranking enough to justify their inclusion.",
+    "Not reliant on one feature": "Performance does not depend on payment format, a known shortcut in this data.",
+    "Calibration": "Scores can be read as probabilities: predicted and observed laundering rates agree.",
+    "Daily stability": "Detection holds on each test day, not only on average.",
+    "Typology coverage": "Every laundering pattern is detected, not only the most common ones.",
+    "Within capacity": "Alert volume on the test days stays within the daily budget.",
+}
+CHECK_NAME = {"Score PSI": "Score drift (PSI)", "Feature PSI": "Feature drift (PSI)"}
+CHECK_INFO = {
+    "PR-AUC": "Ranking quality on the test days, against validation.",
+    "Detection rate": "Share of laundering detected at the default budget, against validation.",
+    "Peak alert volume": "Busiest test day against the daily alert budget.",
+    "Score PSI": "Shift in the distribution of model scores, against validation.",
+    "Feature PSI": "Largest shift in any input feature, against validation.",
+    "Calibration gap": "Largest gap between predicted and observed laundering rates in a score band.",
+    "Data quality": "Warnings raised by the data checks run before modelling.",
+    "Unproductive baseline rules": "Baseline rules that detected no laundering on the test days.",
+}
+
+
 def status_items() -> list[dict]:
+    """Failed validation tests, then monitoring checks outside their limits (a failed test is not repeated as a check)."""
     failed = [] if vtests is None else [
-        dict(check=t.test, value="Failed", ref="", status="breach", note=t.result)
-        for t in vtests.itertuples() if t.status == "fail"]
-    return failed + CHECKS
+        dict(name=TEST_NAME.get(t.test, t.test), kind="Validation test", status="breach", word="Failed",
+             meaning=TEST_INFO.get(t.test, t.criterion), result=t.result) for t in vtests.itertuples() if t.status == "fail"]
+    same = {"Calibration gap": "Calibration"}
+    tests_failed = {f["name"] for f in failed}
+    checks = [dict(name=CHECK_NAME.get(c["check"], c["check"]), kind="Monitoring check", status=c["status"],
+                   word=STATUS_WORD[c["status"]], meaning=CHECK_INFO.get(c["check"], ""), result=f"{c['value']} · {c['detail']}")
+              for c in CHECKS if c["status"] != "ok" and same.get(c["check"]) not in tests_failed]
+    return failed + checks
+
+
+def findings_html(items: list[dict]) -> str:
+    return "<div class='fc-find'>" + "".join(
+        f"<div class='f' style='border-color:{STATUS[i['status']]}; background:{STATUS_TINT[i['status']]}'>"
+        f"<div class='t'>{escape(i['name'])} · <span style='color:{STATUS[i['status']]}'>{escape(i['word'])}</span></div>"
+        f"<div class='m'>{escape(i['meaning'])}</div><div class='r'>{escape(i['kind'])} · {escape(i['result'])}</div></div>"
+        for i in items) + "</div>"
+
+
+def table_html(headers: list[str], rows: list[list], bold: int = 0, status: int | None = None) -> str:
+    """A plain HTML table; the `status` column holds (status key, word) and is coloured."""
+    def td(k, v):
+        if k == status:
+            key, word = v
+            return f"<td class='s' style='color:{STATUS[key]}'>{ICON[key]} {escape(word)}</td>"
+        return f"<td class='n'>{escape(str(v))}</td>" if k == bold else f"<td>{escape(str(v))}</td>"
+    head = "".join(f"<th>{escape(h)}</th>" for h in headers)
+    body = "".join("<tr>" + "".join(td(k, v) for k, v in enumerate(r)) + "</tr>" for r in rows)
+    return f"<table class='fc-table'><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table>"
 
 
 def progression_chart(metric: str, height: int, labels: bool = True) -> go.Figure:
@@ -643,20 +697,19 @@ def overview() -> None:
     with panel(b, "Alert outcomes", "Test days combined · blue = correct outcome", ("Alerts", "alerts")):
         outcomes_grid()
     a, b, c3 = st.columns(3)
-    with panel(a, "Key risk drivers", "Mean absolute SHAP value over 20,000 test transfers", ("Documentation", "explain")):
-        show(shap_bars(6, 250), "ov_shap")
-    with panel(b, "Version history", f"PR-AUC on the day each version was assessed · blue = promoted · live: {LIVE_VERSION}",
-               ("Documentation", "versions")):
+    with panel(a, "Key risk drivers", "Mean absolute SHAP, 20,000 test transfers", ("Documentation", "explain")):
+        show(shap_bars(6, 360), "ov_shap")
+    with panel(b, "Version history", f"PR-AUC when assessed · blue = promoted · live {LIVE_VERSION}", ("Documentation", "versions")):
         if steps is None:
             pending()
         else:
-            show(progression_chart("pr_auc", 250, labels=False), "ov_versions")
-    with panel(c3, "Status", (f"{N_PASS} of {len(vtests)} validation tests passed · " if vtests is not None else "") +
-               f"{N_BREACH} breach, {N_WARN} warnings", ("Insights", "status")):
-        flagged = [c_ for c_ in status_items() if c_["status"] != "ok"]
+            show(progression_chart("pr_auc", 360, labels=False), "ov_versions")
+    with panel(c3, "Status", "Failed validation tests and monitoring exceptions", ("Insights", "status")):
+        flagged = status_items()
         if not flagged:
-            st.success("All checks within limits.")
-        st.markdown(f"<div class='fc-grid'>{check_cards(flagged[:4], with_ref=False)}</div>", unsafe_allow_html=True)
+            st.success("All validation tests passed and all monitoring checks are within limits.")
+        else:
+            st.markdown(findings_html(flagged), unsafe_allow_html=True)
 
 
 # ---------- Insights: discrimination, calibration, stability, and the checks behind them ----------
@@ -678,16 +731,21 @@ def insights() -> None:
         show(budget_chart("recall", budget, 320), "in_recall")
     with panel(b, "Threshold decision", f"Validation days · F1 is highest at {DEFAULT_BUDGET} alerts per day, set as the default"):
         show(threshold_chart(320), "in_threshold")
-    a, b = st.columns(2)
-    with panel(a, "Validation tests", f"{N_PASS} of {len(vtests)} passed · criteria are illustrative" if vtests is not None else None):
+    with panel(st.container(), "Validation tests",
+               (f"{N_PASS} of {len(vtests)} passed · run once on v1.0 before launch · criteria are illustrative and would be "
+                "agreed with model risk") if vtests is not None else None):
         if vtests is None:
             pending()
         else:
-            items = [dict(check=t.test, value=t.result, ref="", status="ok" if t.status == "pass" else "breach", note="")
-                     for t in vtests.itertuples()]
-            st.markdown(f"<div class='fc-grid fc-checks'>{check_cards(items, with_ref=False)}</div>", unsafe_allow_html=True)
-    with panel(b, "Monitoring checks", f"{N_BREACH} breach, {N_WARN} warnings · limits are illustrative"):
-        st.markdown(f"<div class='fc-grid fc-checks'>{check_cards(CHECKS)}</div>", unsafe_allow_html=True)
+            rows = [[TEST_NAME.get(t.test, t.test), TEST_INFO.get(t.test, ""), t.criterion, t.result,
+                     ("ok", "Pass") if t.status == "pass" else ("breach", "Fail")] for t in vtests.itertuples()]
+            st.markdown(table_html(["Test", "Purpose", "Criterion", "Result", "Outcome"], rows, status=4), unsafe_allow_html=True)
+    with panel(st.container(), "Monitoring checks",
+               f"{N_BREACH} breach, {N_WARN} warnings · run on the test days as they would be daily in production · limits are "
+               "illustrative"):
+        rows = [[CHECK_NAME.get(c["check"], c["check"]), CHECK_INFO.get(c["check"], ""), c["value"], c["detail"], c["limits"],
+                 (c["status"], STATUS_WORD[c["status"]])] for c in CHECKS]
+        st.markdown(table_html(["Check", "Monitors", "Value", "Detail", "Limits", "Status"], rows, status=5), unsafe_allow_html=True)
 
 
 # ---------- Alerts: the queue and why each alert fired ----------
@@ -1012,10 +1070,11 @@ def versions() -> None:
                 st.markdown("<ul class='fc-grounds'>" + "".join(
                     f"<li><span class='i'>{escape(k)}</span>{escape(str(v))}</li>" for k, v in changes) + "</ul>",
                     unsafe_allow_html=True)
-            if rr["kind"] == "Launch" and ADOPTED is not None and isinstance(ADOPTED.get("tests"), list):
-                items = [dict(check=t["test"], value=t["result"], ref="", status="ok" if t["status"] == "pass" else "breach",
-                              note="") for t in ADOPTED["tests"]]
-                st.markdown(f"<div class='fc-grid fc-checks'>{check_cards(items, with_ref=False)}</div>", unsafe_allow_html=True)
+            if rr["kind"] == "Launch" and vtests is not None:
+                rows = [[TEST_NAME.get(t.test, t.test), t.criterion, t.result,
+                         ("ok", "Pass") if t.status == "pass" else ("breach", "Fail")] for t in vtests.itertuples()]
+                st.markdown("**Launch validation**")
+                st.markdown(table_html(["Test", "Criterion", "Result", "Outcome"], rows, status=3), unsafe_allow_html=True)
         with r:
             srch = rr["search"]
             if isinstance(srch, list) and srch:
