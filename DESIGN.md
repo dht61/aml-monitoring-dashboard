@@ -38,7 +38,8 @@ Monitoring is grouped the way model-risk tools group it: discrimination (how wel
 the scores mean what they say) and stability (whether inputs and outputs shift). Versions are shown the way
 champion/challenger tools show them: the live model, the challengers, and the rule for promoting one.
 
-A model changes in two ways, and the versions are shown as one story that mixes both, in the order they happened:
+A model changes in two ways, and the versions are shown as one story that mixes both, in the order they happened. Each
+change produces a candidate, which is promoted to live or not:
 
 - **New data (data refresh):** the recipe stays the same and the training days move forward.
 - **Model change:** the training days stay the same and one thing in the recipe changes (features, settings or
@@ -82,7 +83,10 @@ of the case is. No headline numbers: it introduces the other tabs rather than re
 - **Approach:** the model and why it was chosen, the baseline, the alert threshold, explainability and versioning.
 - **Key results:** detection and precision against the rules at the default budget, validation tests passed and
   open findings, and the outcome of the version timeline.
-- **Version history:** one line per day, generated from the version log, ending with the live version.
+- **Version history:** each day's scheduled retrain and model change with its outcome, generated from the version
+  log, ending with the live version.
+  - Promoted or not promoted, never adopted or rejected: a retrain always runs, and what is decided is whether
+    the candidate replaces the live model. If it does not, the live model is retained.
 - **Tab cards:** one card per tab with what it holds and an Open button.
   - Why: a reader new to the dashboard knows where to look before opening anything.
 
@@ -111,10 +115,10 @@ Every card has a Details link to the page that explains it.
 - **Top drivers:** the six features with the largest average SHAP effect.
   - Why: a first look at what the model relies on.
   - Details: Documentation, under Explainability.
-- **Versions:** every version in order, each scored on the new day it was judged on. Blue means adopted. The
+- **Versions:** every version in order, each scored on the new day it was judged on. Blue means promoted. The
   subtitle names the live model.
-  - Why: shows at a glance that the model is changed deliberately, one step at a time, and that changes can be
-    rejected.
+  - Why: shows at a glance that the model is changed deliberately, one step at a time, and that a candidate is
+    only promoted when it meets the criteria.
   - Details: Documentation, under Versions.
 - **Status:** failed validation tests and any monitoring check at warning or breach.
   - Why: exceptions only. A reviewer sees what needs attention without reading every check.
@@ -185,12 +189,12 @@ What an investigator sees: which alerts to work, and why each one fired.
 Control first (the version story), then explanation, then the model itself and the rules it is compared with.
 
 - **Live version, steps after launch, PR-AUC on the last day, launch tests passed:** what is live now, how many
-  steps were tried and how many adopted, whether the live model beats v1.0 left alone, and v1.0's launch result.
+  candidates were assessed and how many promoted, whether the live model beats v1.0 left alone, and v1.0's launch result.
   - Why: the first questions in a model review.
 - **The story:** one card per version, in order. Each card shows the day, whether it was new data or a model
-  change, what changed, PR-AUC against the model it had to beat, and the decision.
+  change, what changed, PR-AUC against the model it had to beat, and the outcome.
   - Why: the whole history at a glance, read left to right.
-- **Rule 1, PR-AUC on the new day:** each candidate (blue if adopted, grey if not) against a dash for the model it
+- **Rule 1, PR-AUC on the new day:** each candidate (blue if promoted, grey if not) against a dash for the model it
   had to beat. Circles are new data, diamonds are model changes. Shading groups each day.
   - The rule:
     - A refresh must not score lower than the live model.

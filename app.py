@@ -147,6 +147,9 @@ ADOPTED = runs[runs.decision == "Adopted"].iloc[-1] if runs is not None and (run
 N_PASS = int((vtests.status == "pass").sum()) if vtests is not None else None
 LIVE = steps[steps.decision == "Adopted"].iloc[-1] if steps is not None else None
 LIVE_VERSION = str(LIVE.version) if LIVE is not None else (str(ADOPTED.version) if ADOPTED is not None else "")
+if steps is not None:
+    # every candidate (a scheduled retrain or a model change) is either promoted to live or not; if not, the live model stays
+    steps["outcome"] = np.select([steps.kind == "Launch", steps.decision == "Adopted"], ["Launched", "Promoted"], "Not promoted")
 KIND = {"Launch": ("star", "Launch"), "Data refresh": ("circle", "New data"), "Model change": ("diamond", "Model change")}
 
 
@@ -440,7 +443,7 @@ def status_items() -> list[dict]:
 
 
 def progression_chart(metric: str, height: int, labels: bool = True) -> go.Figure:
-    """Every version in order: the candidate (blue = adopted, grey = rejected) against the model it had to beat.
+    """Every version in order: the candidate (blue = promoted, grey = not) against the model it had to beat.
     Circle = new data (refresh), diamond = model change, star = launch. Shaded bands group each day."""
     st_ = steps.reset_index(drop=True)
     x = list(st_.version)
@@ -461,7 +464,7 @@ def progression_chart(metric: str, height: int, labels: bool = True) -> go.Figur
         marker=dict(size=13, symbol=[KIND[k][0] for k in st_.kind], color=[MODEL if o else RULES for o in ok],
                     line=dict(color="white", width=1.5)),
         text=[f"{v:.2f}" if pd.notna(v) else "" for v in st_[metric]], textposition="top center",
-        customdata=np.stack([st_.kind, st_.change, st_.decision], axis=-1),
+        customdata=np.stack([st_.kind, st_.change, st_.outcome], axis=-1),
         hovertemplate="%{x} · %{customdata[0]}<br>%{customdata[1]}<br>%{y:.3f} · %{customdata[2]}<extra></extra>")
     if metric == "psi":
         fig.add_hline(y=LIMITS["psi"][1], line=dict(color=INK_2, dash="dash", width=1), annotation_text=f"breach {LIMITS['psi'][1]}",
@@ -555,8 +558,8 @@ def introduction() -> None:
             f"- **Baseline**: {len(rules)} rules representative of current monitoring, thresholds tuned on the training days\n"
             "- **Alert threshold**: set on the validation days to produce the daily alert budget, then applied unchanged\n"
             "- **Explainability**: SHAP attributions and plain-language red flags for every alert\n"
-            "- **Versioning**: after launch, each test day brings a retrain on new data and one model change, each "
-            "adopted only if it meets fixed criteria")
+            "- **Versioning**: after launch, each test day brings a scheduled retrain and one model change; a candidate "
+            "is promoted only if it meets fixed criteria, otherwise the live model is retained")
     with panel(b, "Key results", f"Test days · {DEFAULT_BUDGET} alerts a day"):
         lines = [f"- **Detection**: {pct(kpis.model_recall)} of laundering, against {pct(kpis.rules_recall)} for the rules",
                  f"- **Precision**: {pct(kpis.model_precision)} of alerts are laundering, against {pct(kpis.rules_precision)}"]
@@ -567,19 +570,28 @@ def introduction() -> None:
             after = steps[steps.kind != "Launch"]
             diff = vdays[vdays.live_version != "v1.0"]
             better = int((diff.live_pr_auc > diff.frozen_pr_auc).sum())
-            lines.append(f"- **Versioning**: {int((after.decision == 'Adopted').sum())} of {len(after)} changes adopted; the "
+            lines.append(f"- **Versioning**: {int((after.outcome == 'Promoted').sum())} of {len(after)} candidates promoted; the "
                          f"updated model outperformed v1.0 left unchanged on {better} of {len(diff)} days")
         st.markdown("\n".join(lines))
 
     if steps is not None:
-        def what(r) -> str:
-            if r.kind == "Launch":
-                return f"{r.version} launched after full validation"
-            change = "retrained on new data" if r.kind == "Data refresh" else str(r.change).split(": ", 1)[-1]
-            return f"{change} ({r.version}, {r.decision.lower()})"
-        lines = [f"- **{day(d, False)}**: " + "; ".join(what(r) for r in g.itertuples())
-                 for d, g in steps.groupby("date", sort=False)]
-        with panel(st.container(), "Version history", "Launch, then each test day a retrain on new data and one model change",
+        lines = []
+        for d, g in steps.groupby("date", sort=False):
+            items = []
+            for r in g.itertuples():
+                if r.kind == "Launch":
+                    tests = f"{int(ADOPTED.tests_passed)} of {int(ADOPTED.tests_total)} tests passed, " if ADOPTED is not None else ""
+                    items.append(f"{r.version} launched after full validation ({tests}validation PR-AUC {r.pr_auc:.3f})")
+                    continue
+                what = (f"Scheduled retrain on {period(r.trained_on)}" if r.kind == "Data refresh"
+                        else f"Model change, {str(r.change).split(': ', 1)[-1]}")
+                score = f"PR-AUC {r.pr_auc:.3f} vs {r.live_pr_auc:.3f}"
+                items.append(f"{what}: {r.version} promoted ({score})" if r.outcome == "Promoted" else
+                             f"{what}: {r.version} not promoted ({score}); {r.compared_with} retained")
+            lines.append(f"- **{day(d, False)}**\n" + "\n".join(f"  - {t}" for t in items))
+        with panel(st.container(), "Version history",
+                   "Each test day the live model is retrained on the latest four days and one model change is tested. A "
+                   "candidate is promoted only if it meets the promotion criteria; otherwise the live model is retained.",
                    ("Documentation", "intro_versions")):
             st.markdown("\n".join(lines + [f"- **Live**: {LIVE_VERSION}"]))
 
@@ -611,7 +623,7 @@ def overview() -> None:
     a, b, c3 = st.columns(3)
     with panel(a, "Top drivers", "Mean |SHAP|", ("Documentation", "explain")):
         show(shap_bars(6, 250), "ov_shap")
-    with panel(b, "Versions", f"PR-AUC on each new day · blue = adopted · live {LIVE_VERSION}", ("Documentation", "versions")):
+    with panel(b, "Versions", f"PR-AUC on each new day · blue = promoted · live {LIVE_VERSION}", ("Documentation", "versions")):
         if steps is None:
             pending()
         else:
@@ -742,7 +754,7 @@ def documentation() -> None:
         last = vdays.sort_values("date").iloc[-1] if vdays is not None else None
         kpi_row([
             dict(label="Live version", value=LIVE_VERSION, help=f"{LIVE.kind}: {LIVE.change}"),
-            dict(label="Steps after launch", value=str(len(after)), delta=f"{n_ad} adopted, {len(after) - n_ad} rejected", color="off",
+            dict(label="Steps after launch", value=str(len(after)), delta=f"{n_ad} promoted, {len(after) - n_ad} not promoted", color="off",
                  help=f"{int((after.kind == 'Data refresh').sum())} data refreshes and {int((after.kind == 'Model change').sum())} model changes."),
             dict(label="PR-AUC, last day", value=f"{last.live_pr_auc:.3f}" if last is not None else "—",
                  delta=f"{last.live_pr_auc - last.frozen_pr_auc:+.3f} vs v1.0 never changed" if last is not None else None,
@@ -880,9 +892,9 @@ def story_strip() -> None:
         cards.append(
             f"<div class='s' style='border-left:4px solid {colour}'><div class='k'>{escape(day(r.date, False))} · "
             f"{escape(KIND[r.kind][1])}</div><div class='n'>{escape(r.version)}</div><div class='t'>{escape(what)}</div>"
-            f"<div class='v'>{escape(score)}</div><div class='t' style='color:{colour}; font-weight:600'>{escape(r.decision)}</div></div>")
+            f"<div class='v'>{escape(score)}</div><div class='t' style='color:{colour}; font-weight:600'>{escape(r.outcome)}</div></div>")
     with st.container(border=True):
-        card_head("The story", "Each card is one version: when, what changed, PR-AUC against the model it had to beat, decision")
+        card_head("The story", "Each card is one version: when, what changed, PR-AUC against the model it had to beat, outcome")
         st.markdown(f"<div class='fc-flow'>{'<div class=a>→</div>'.join(cards)}</div>", unsafe_allow_html=True)
 
 
@@ -893,7 +905,7 @@ def versions() -> None:
     story_strip()
     a, b, c3 = st.columns(3)
     with panel(a, "Rule 1: PR-AUC on the new day", "Must not fall below the dash, the model it has to beat (changes have "
-               "their own allowance) · ● new data ◆ model change · blue = adopted"):
+               "their own allowance) · ● new data ◆ model change · blue = promoted"):
         show(progression_chart("pr_auc", 280), "ver_auc")
     with panel(b, "Rule 2: feature drift", "Largest feature PSI, the day vs the model's training days · must not end up above "
                "the dash, or must stay under the breach line"):
@@ -924,21 +936,21 @@ def versions() -> None:
             "Against": steps.compared_with.fillna("—"),
             "PR-AUC": [f"{p_:.3f}" + (f" vs {q_:.3f}" if pd.notna(q_) else " (validation)") for p_, q_ in zip(steps.pr_auc, steps.live_pr_auc)],
             "Max PSI": [f"{p_:.2f} vs {q_:.2f}" if pd.notna(p_) else "—" for p_, q_ in zip(steps.psi, steps.live_psi)],
-            "Decision": steps.decision,
+            "Outcome": steps.outcome,
         })
         st.dataframe(view, hide_index=True, column_config={"Change": st.column_config.TextColumn(width="large")})
     with st.container(border=True):
         card_head("Version detail", "Pick a version: what changed and why, the decision, and the evidence behind it")
         by_v = steps.set_index("version")
         ver = st.selectbox("Version", list(steps.version)[::-1], key="step", label_visibility="collapsed",
-                           format_func=lambda v_: f"{v_} · {KIND[by_v.loc[v_, 'kind']][1]} · {day(by_v.loc[v_, 'date'])} · {by_v.loc[v_, 'decision']}")
+                           format_func=lambda v_: f"{v_} · {KIND[by_v.loc[v_, 'kind']][1]} · {day(by_v.loc[v_, 'date'])} · {by_v.loc[v_, 'outcome']}")
         rr = by_v.loc[ver]
         l, r = st.columns([1.5, 1])
         with l:
             colour = STATUS["ok"] if rr["decision"] == "Adopted" else STATUS["breach"]
             st.markdown(
                 f"<div class='fc-chk' style='border-color:{colour}; margin-bottom:8px'>"
-                f"<div class='n'>{escape(ver)} · {escape(rr['kind'])} · <span style='color:{colour}'>{escape(rr['decision'])}</span></div>"
+                f"<div class='n'>{escape(ver)} · {escape(rr['kind'])} · <span style='color:{colour}'>{escape(rr['outcome'])}</span></div>"
                 f"<div class='note'><b>Change</b> {escape(rr['change'])}<br><b>Why</b> {escape(rr['reason'])}"
                 f"<br><b>Trained on</b> {escape(period(rr['trained_on']))}"
                 f"<br><b>Decision</b> {escape(rr['decision_note'])}</div></div>", unsafe_allow_html=True)

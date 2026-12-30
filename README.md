@@ -62,15 +62,15 @@ outside the named patterns is only 2% detected).
 The version timeline (`reports/timeline-*.md`), PR-AUC on the day vs the model live at that point:
 
 - 09-08: v1.0 scores the day (0.522). Its "so far" counts have drifted (PSI 2.97).
-  - New data, v1.0.1 (trained 09-04 to 09-07): 0.583. Adopted.
-  - v1.1, 72-hour windows: 0.568 vs 0.583, more than 0.01 lower. Rejected.
+  - New data, v1.0.1 (trained 09-04 to 09-07): 0.583. Promoted.
+  - v1.1, 72-hour windows: 0.568 vs 0.583, more than 0.01 lower. Not promoted.
 - 09-09: v1.0.1 scores the day (0.507).
-  - New data, v1.0.2: 0.494 vs 0.507. Rejected.
-  - v1.2, parameter grid: the starting settings won the search again, so no gain (0.494). Rejected.
+  - New data, v1.0.2: 0.494 vs 0.507. Not promoted; v1.0.1 retained.
+  - v1.2, parameter grid: the starting settings won the search again, so no gain (0.494). Not promoted.
 - 09-10: v1.0.1 scores the day (0.551).
-  - New data, v1.0.3 (trained 09-06 to 09-09): 0.569. Adopted.
-  - v1.3, logistic regression: 0.339. Rejected.
-- Live at the end: v1.0.3, the launch recipe on newer days. All three model changes were rejected.
+  - New data, v1.0.3 (trained 09-06 to 09-09): 0.569. Promoted.
+  - v1.3, logistic regression: 0.339. Not promoted.
+- Live at the end: v1.0.3, the launch recipe on newer days. None of the three model changes was promoted.
 - Did it pay off: on 09-09 and 09-10 the live model scored 0.507 and 0.551, against 0.451 and 0.506 for v1.0 never
   changed. In the top 300 a day that is 221 vs 197 and 209 vs 190 laundering transfers caught.
 
