@@ -310,6 +310,20 @@ def psi(ref, cur, bins=10):
     return float(np.sum((b - a) * np.log(b / a)))
 
 
+def psi_bins(ref, cur, bins=10):
+    """The bins psi() uses (reference deciles): each side's share and each bin's contribution to the PSI."""
+    q = np.unique(np.quantile(ref, np.linspace(0, 1, bins + 1)))
+    if len(q) < 3:
+        return []
+    e = q.copy()
+    e[0], e[-1] = -np.inf, np.inf
+    a = np.histogram(ref, e)[0] / len(ref)
+    b = np.histogram(cur, e)[0] / max(len(cur), 1)
+    ac, bc = np.clip(a, 1e-6, None), np.clip(b, 1e-6, None)
+    return [dict(bin=k + 1, lo=float(q[k]), hi=float(q[k + 1]), ref_share=float(a[k]), cur_share=float(b[k]),
+                 contribution=float((bc[k] - ac[k]) * np.log(bc[k] / ac[k]))) for k in range(len(a))]
+
+
 log("features")
 log_amt = np.log10(amt_usd + 1.0)
 hour_all, dow_all = df["ts"].dt.hour.to_numpy(), df["ts"].dt.day_of_week.to_numpy()
@@ -730,7 +744,7 @@ if LIVE:
         rows = dates == d
         s_ = m.proba(rows)
         yy = y[rows]
-        worst, every = (0.0, ""), []
+        worst, every, binned = (0.0, ""), [], []
         for j, c in enumerate(m.cols):
             if c in CAT or c in CALENDAR:
                 continue
@@ -739,9 +753,10 @@ if LIVE:
             if len(ref) and len(cur):
                 v = psi(ref, cur)
                 every.append((c, v))
+                binned.append((c, psi_bins(ref, cur)))
                 worst = max(worst, (v, LABEL[c]))
         return dict(pr_auc=average_precision_score(yy, s_), caught=int(yy[np.argsort(-s_, kind="stable")[:budget]].sum()),
-                    psi=worst[0], psi_feature=worst[1], psi_all=every)
+                    psi=worst[0], psi_feature=worst[1], psi_all=every, bins_all=binned)
 
     def importance(m, d):
         """Mean |contribution| of each feature on a fixed sample of day d, largest first."""
@@ -814,8 +829,8 @@ if LIVE:
         b = a if frozen is live else day_stats(frozen, d)
         day_rows.append({"date": d, "live_version": live_ver, "transactions": int((dates == d).sum()),
                          "laundering": int(y[dates == d].sum()), "budget": budget,
-                         **{f"live_{k_}": v for k_, v in a.items() if k_ != "psi_all"},
-                         **{f"frozen_{k_}": v for k_, v in b.items() if k_ != "psi_all"}})
+                         **{f"live_{k_}": v for k_, v in a.items() if k_ not in ("psi_all", "bins_all")},
+                         **{f"frozen_{k_}": v for k_, v in b.items() if k_ not in ("psi_all", "bins_all")}})
         # the live record: every transfer of the day scored by the model live that morning, with that model's cut-off
         # for each budget set on the days it was last assessed on (validation for v1.0, its assessment day after that)
         rd = dates == d
@@ -823,7 +838,7 @@ if LIVE:
         ref_p = live.proba(live_ref)
         n_ref = len(np.unique(dates[live_ref]))
         cut[d] = {b_: kth(ref_p, b_ * n_ref) for b_ in BUDGETS}
-        record[d] = dict(model=live, version=live_ver, ref_scores=ref_p, psi_all=a["psi_all"])
+        record[d] = dict(model=live, version=live_ver, ref_scores=ref_p, psi_all=a["psi_all"], bins_all=a["bins_all"])
         log("day", d, live_ver, a, "never changed", b)
         k = days.index(d)
         tdays = days[k - WINDOW_DAYS:k]
@@ -912,9 +927,26 @@ if LIVE:
                         "laundering": int(yy.sum()), "model_alerts": int(fm_.sum()), "model_caught": tp,
                         "model_precision": tp / fm_.sum() if fm_.sum() else None, "model_recall": tp / yy.sum() if yy.sum() else None,
                         "rules_alerts": int(fr_.sum()), "rules_recall": int((fr_ & (yy == 1)).sum()) / yy.sum() if yy.sum() else None,
-                        "score_psi": psi(record[d_]["ref_scores"], live_p[rd_])})
+                        "score_psi": psi(record[d_]["ref_scores"], live_p[rd_]), "cutoff": float(cut[d_][budget])})
         drift_l += [{"date": d_, "feature": c_, "label": LABEL[c_], "psi": v_, "version": record[d_]["version"]}
                     for c_, v_ in record[d_]["psi_all"]]
+    bins_l = [{"date": d_, "version": record[d_]["version"], "feature": c_, "label": LABEL[c_], **b_}
+              for d_ in test_days for c_, bl in record[d_]["bins_all"] for b_ in bl]
+    write_dataset("live_feature_bins", bins_l, "Live record: for each numeric feature and test day, the reference deciles (the "
+                  "live model's training days), each side's share and each bin's contribution to the PSI.")
+    edges_s = np.arange(-7.0, 0.001, 0.25)
+    score_l = []
+    for d_ in test_days:
+        rd_ = dates == d_
+        cur_ = np.log10(np.clip(live_p[rd_], 1e-7, 1.0))
+        ref_ = np.log10(np.clip(record[d_]["ref_scores"], 1e-7, 1.0))
+        hc, hr = np.histogram(cur_, edges_s)[0], np.histogram(ref_, edges_s)[0]
+        hl = np.histogram(cur_[y[rd_] == 1], edges_s)[0]
+        score_l += [{"date": d_, "version": record[d_]["version"], "lo": float(edges_s[k_]), "hi": float(edges_s[k_ + 1]),
+                     "share": hc[k_] / len(cur_), "ref_share": hr[k_] / len(ref_), "laundering": int(hl[k_])}
+                    for k_ in range(len(edges_s) - 1)]
+    write_dataset("live_score_bins", score_l, "Live record: distribution of log10 model scores each test day against the scores "
+                  "on the days the live model's cut-off was set, with the laundering transfers in each bin.")
     write_dataset("live_daily", daily_l, "Live record per test day: the model live that morning, volume, alerts, detection, and "
                   "drift of its scores against the days its cut-off was set on.")
     write_dataset("live_feature_drift", drift_l, "Live record: PSI of each numeric feature per test day, against the training days "
@@ -1067,7 +1099,7 @@ if LIVE:
     (RESULTS / "reports" / f"{RUN_ID}.md").write_text(report)
     for name in ("versions", "version_days", "live_operating_points", "live_kpis", "live_daily", "live_feature_drift",
                  "live_calibration", "live_typology_coverage", "live_segments", "live_shap_global", "live_shap_points",
-                 "live_alert_queue", "live_shap_local"):
+                 "live_alert_queue", "live_shap_local", "live_feature_bins", "live_score_bins"):
         shutil.copy(OUT / f"{name}.json", RESULTS / "dashboard" / f"{name}.json")
     log("done", RUN_ID, "live", live_ver)
     raise SystemExit(0)

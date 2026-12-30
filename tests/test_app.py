@@ -15,7 +15,7 @@ def test_app_runs_and_reacts():
     at = AppTest.from_file(APP, default_timeout=120).run()
     ok(at)
     assert at.session_state["view"] == "Introduction"
-    for target in ("Overview", "Insights", "Alerts", "Documentation"):   # each tab card opens its tab
+    for target in ("Overview", "Data", "Insights", "Alerts", "Documentation"):   # each tab card opens its tab
         at.session_state["view"] = "Introduction"
         at.run()
         at.button(key=f"go_intro_{target.lower()}").click().run()

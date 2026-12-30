@@ -88,8 +88,9 @@ current model (the last one promoted).
 - **Scope line:** under the tab bar on Overview, Insights and Alerts: the live record's period, the models live on
   each day, the current model and the budget.
   - Why: every number on those tabs depends on these.
-- **Five tabs:** Introduction, Overview, Insights, Alerts and Documentation.
-  - Why: one subject per tab. The Introduction tells the story in brief; the other four hold the evidence.
+- **Six tabs:** Introduction, Overview, Data, Insights, Alerts and Documentation.
+  - Why: one subject per tab, in the order a reviewer follows: what comes in, what is learned from it, what
+    investigators work, how it is governed. The Introduction tells the story in brief.
 
 ## Introduction
 
@@ -152,6 +153,31 @@ Every card has a Details link to the page that explains it.
 - **Row heights:** the charts in each Overview row are sized to match the card beside them, and every Details
   button sits at the bottom of its card, so cards and buttons line up across a row.
   - Details: Insights.
+
+## Data
+
+What comes in and how it becomes model inputs.
+
+- **Transfers, Laundering rate, Features, Data checks:** the size of the data, its laundering rate, the number of
+  engineered features, and the data-quality result.
+- **Dataset:** transfers and laundering rate by day (colour = role in the split), and on the test days the payment
+  format mix (share of transfers against share of laundering) and laundering by pattern.
+  - Why: every result depends on the population; the format mix shows the ACH concentration behind the payment-format
+    findings.
+- **Feature engineering:** the pipeline in six steps (ledger, preparation, account histories, time windows, network,
+  features) and a catalogue of every feature of the current model: group, definition, window, ledger fields, rank and
+  importance.
+  - Why: a reviewer can see what each input means and where it comes from, and that each uses only earlier data.
+- **Distributions and drift:**
+  - Feature drift by day: PSI of every numeric feature against the training days of the model live that day, banded
+    stable, watch and breach.
+  - Largest drift, retrained against unchanged: the evidence for daily retraining (moved here from Insights).
+  - Why the running counts drift: counts "so far" grow by construction; windowed counts do not.
+  - Feature distribution: for a chosen feature and day, the share of transfers in each reference decile against the
+    reference; PSI is the sum of the bin contributions.
+  - Score distribution: each day's scores against the days the live model's cut-off was set on, with the cut-off.
+  - Why: a PSI number says that something moved; the distributions show what moved and how.
+- **Data quality:** every check run on the ledger before modelling, with its result.
 
 ## Insights
 

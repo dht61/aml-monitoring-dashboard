@@ -18,6 +18,8 @@ height.
 - **Introduction**: purpose, the data split, the approach, key results, the version history and a card for each tab.
 - **Overview**: alerts / day, detection rate, false positive rate, PR-AUC; the main charts (detection by budget,
   alert outcomes, top drivers, versions, status). Each card's Details button opens the page behind it.
+- **Data**: the dataset by day and split, the feature engineering (pipeline and a catalogue of every feature),
+  feature and score distributions and drift, and the data-quality checks.
 - **Insights**: findings and decisions. Each finding (drift, model design, features, threshold, calibration,
   coverage, baseline rules) with the decision taken and its status, then the evidence: feature importance across the
   live versions, feature drift with and without retraining, the threshold decision and detection by laundering pattern.

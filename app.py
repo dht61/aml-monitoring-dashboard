@@ -24,9 +24,10 @@ REPORTS = ROOT / "reports"
 MODEL = "#2a78d6"
 MODEL_PALE = "#b7d3f6"
 RULES = "#a3a29c"
-STATUS = {"ok": "#0ca30c", "warn": "#e09b00", "breach": "#d03b3b"}
-STATUS_TINT = {"ok": "rgba(12,163,12,0.07)", "warn": "rgba(250,178,25,0.12)", "breach": "rgba(208,59,59,0.09)"}
-ICON = {"ok": "✓", "warn": "!", "breach": "✕"}
+STATUS = {"ok": "#0ca30c", "warn": "#e09b00", "breach": "#d03b3b", "info": "#52514e"}
+STATUS_TINT = {"ok": "rgba(12,163,12,0.07)", "warn": "rgba(250,178,25,0.12)", "breach": "rgba(208,59,59,0.09)",
+               "info": "rgba(0,0,0,0.03)"}
+ICON = {"ok": "✓", "warn": "!", "breach": "✕", "info": "i"}
 INK_2 = "#52514e"
 GRID = "rgba(0,0,0,0.08)"
 
@@ -137,6 +138,8 @@ typ = pick("typology_coverage") if (DATA / "typology_coverage.json").exists() el
 seg = pick("segments") if (DATA / "segments.json").exists() else None                  # detection by payment format etc.
 ind = load_opt("indicators")         # red flags: lift and share of laundering on the test days
 combos = load_opt("indicator_combos") # laundering rate by number of red flags firing
+fbins = load_opt("live_feature_bins") # each feature's reference deciles and the day's share in each
+sbins = load_opt("live_score_bins")   # each day's score distribution against the reference
 CURRENT = str(kpis.get("current_version", "v1.0")) if LIVE_REC else "v1.0"
 LIVE_SEQ = " → ".join(kpis["live_versions"]) if LIVE_REC else "v1.0"
 
@@ -489,7 +492,7 @@ m_row, r_row = at_budget("model", budget), at_budget("rules", budget)
 st.markdown("## Transaction Monitoring")
 
 
-VIEWS = ["Introduction", "Overview", "Insights", "Alerts", "Documentation"]
+VIEWS = ["Introduction", "Overview", "Data", "Insights", "Alerts", "Documentation"]
 st.session_state.setdefault("view_prev", VIEWS[0])
 st.session_state.setdefault("view", st.session_state.view_prev)
 
@@ -780,6 +783,8 @@ CHECK = {c_["check"]: c_ for c_ in CHECKS}
 TAB_SUMMARY = {
     "Overview": "Headline performance against the baseline rules at the selected budget, with the key risk drivers, "
                 "version history and open exceptions.",
+    "Data": "The dataset by day and split, how the 33 features are engineered from the ledger, feature and score drift, "
+            "and the data-quality checks.",
     "Insights": "What the analysis shows and the decision each supports (capacity, prioritisation, investigation, model "
                 "development, retraining), control findings with their responses, and feature importance across versions.",
     "Alerts": "A sample alert queue; for each alert, the red flags that triggered it (grounds for suspicion) and its "
@@ -897,6 +902,260 @@ def overview() -> None:
             st.success("All validation tests passed and all monitoring checks are within limits.")
         else:
             st.markdown(findings_html(flagged), unsafe_allow_html=True)
+
+
+# ---------- Data: the dataset, how features are engineered, distributions and drift, data quality ----------
+FE_STEPS = [
+    ("Ledger", "Time, sender, receiver, amounts, currencies, payment format"),
+    ("Prepare", "Amounts converted to USD; 1 Sep kept as history; later days removed; quality checks"),
+    ("Account histories", "Every account's payments in and out, in time order"),
+    ("Time windows", "Counts and values in the last hour, 24 hours and so far"),
+    ("Network", "First payment between a pair, counterparties, pass-through, PageRank"),
+    ("Features", "33 per transfer, each from earlier data only"),
+]
+ALL = "All history since 1 Sep"
+FEATURE_DOC = {  # definition, window, ledger fields
+    "log_amount_usd": ("Amount converted to USD, log10 scale", "This transfer", "Amount, currency"),
+    "fmt": ("Payment format: ACH, wire, cheque, credit card, cash, Bitcoin or reinvestment", "This transfer", "Payment format"),
+    "cur_paid": ("Currency the sender paid in", "This transfer", "Payment currency"),
+    "cur_recv": ("Currency the receiver was paid in", "This transfer", "Receiving currency"),
+    "cross_currency": ("Paid and received currencies differ", "This transfer", "Payment and receiving currency"),
+    "same_bank": ("Sender and receiver hold accounts at the same bank", "This transfer", "Sender and receiver bank"),
+    "self_transfer": ("Sender and receiver are the same account", "This transfer", "Sender, receiver"),
+    "hour": ("Hour of day of the transfer", "This transfer", "Timestamp"),
+    "s_out_1h": ("Payments the sender made", "Last hour", "Sender, timestamp"),
+    "s_out_24h": ("Payments the sender made", "Last 24 hours", "Sender, timestamp"),
+    "s_out_sofar": ("Payments the sender made", ALL, "Sender, timestamp"),
+    "s_in_24h": ("Payments the sender received", "Last 24 hours", "Sender, receiver, timestamp"),
+    "s_in_sofar": ("Payments the sender received", ALL, "Sender, receiver, timestamp"),
+    "s_sum_out_24h_log": ("Value the sender paid out, USD, log10", "Last 24 hours", "Sender, amount, timestamp"),
+    "s_secs_since_prev_out": ("Time since the sender's previous payment", ALL, "Sender, timestamp"),
+    "s_amt_vs_usual": ("This amount against the sender's average payment, log10 ratio", ALL, "Sender, amount"),
+    "r_in_1h": ("Payments the receiver received", "Last hour", "Receiver, timestamp"),
+    "r_in_24h": ("Payments the receiver received", "Last 24 hours", "Receiver, timestamp"),
+    "r_in_sofar": ("Payments the receiver received", ALL, "Receiver, timestamp"),
+    "r_out_24h": ("Payments the receiver made", "Last 24 hours", "Sender, receiver, timestamp"),
+    "r_out_sofar": ("Payments the receiver made", ALL, "Sender, receiver, timestamp"),
+    "r_sum_in_24h_log": ("Value the receiver received, USD, log10", "Last 24 hours", "Receiver, amount, timestamp"),
+    "r_secs_since_prev_in": ("Time since the receiver's previous incoming payment", ALL, "Receiver, timestamp"),
+    "first_pair": ("First payment from this sender to this receiver", ALL, "Sender, receiver"),
+    "s_distinct_payees": ("Distinct accounts the sender has paid", ALL, "Sender, receiver"),
+    "r_distinct_payers": ("Distinct accounts that have paid the receiver", ALL, "Sender, receiver"),
+    "s_new_payees_24h": ("Accounts the sender paid for the first time", "Last 24 hours", "Sender, receiver, timestamp"),
+    "r_new_payers_24h": ("Accounts that paid the receiver for the first time", "Last 24 hours", "Sender, receiver, timestamp"),
+    "s_secs_since_prev_in": ("Time since the sender last received money", ALL, "Sender, receiver, timestamp"),
+    "s_pass_ratio": ("Sender's payments out per payment in", ALL, "Sender, receiver"),
+    "r_pass_ratio": ("Receiver's payments out per payment in", ALL, "Sender, receiver"),
+    "s_pagerank": ("Sender's PageRank on the transfer network, log10 relative to the average account",
+                   "Network before the day judged", "Sender, receiver"),
+    "r_pagerank": ("Receiver's PageRank on the transfer network, log10 relative to the average account",
+                   "Network before the day judged", "Sender, receiver"),
+}
+ROLE_COLORS = {"Burn-in": "#c3c2b7", "Train": "#6250d6", "Validation": "#eb6834", "Test": MODEL}
+
+
+def volume_chart(height: int) -> go.Figure:
+    d = days_.sort_values("date")
+    fig = go.Figure()
+    for role, g in d.groupby("role", sort=False):
+        fig.add_bar(x=[day(v, False) for v in g.date], y=g.transactions, name=role, marker_color=ROLE_COLORS.get(role, RULES),
+                    customdata=g.laundering, hovertemplate="%{x}: %{y:,} transfers · %{customdata} laundering<extra></extra>")
+    fig.update_yaxes(title="Transfers")
+    return style(fig, height)
+
+
+def rate_chart(height: int) -> go.Figure:
+    d = days_.sort_values("date").assign(rate=lambda x: x.laundering / x.transactions)
+    fig = go.Figure()
+    for role, g in d.groupby("role", sort=False):
+        fig.add_bar(x=[day(v, False) for v in g.date], y=g.rate, name=role, marker_color=ROLE_COLORS.get(role, RULES),
+                    hovertemplate="%{x}: %{y:.3%} of transfers are laundering<extra></extra>")
+    fig.update_yaxes(title="Laundering rate", tickformat=".2%")
+    return style(fig, height)
+
+
+def format_mix_chart(height: int) -> go.Figure:
+    pf = seg[seg.dimension == "Payment format"].copy()
+    pf["t_share"] = pf.transactions / pf.transactions.sum()
+    pf["l_share"] = pf.laundering / max(pf.laundering.sum(), 1)
+    pf = pf.sort_values("t_share")
+    fig = go.Figure()
+    fig.add_bar(y=pf.segment, x=pf.t_share, orientation="h", name="Share of transfers", marker_color=RULES,
+                hovertemplate="%{y}: %{x:.1%} of transfers<extra></extra>")
+    fig.add_bar(y=pf.segment, x=pf.l_share, orientation="h", name="Share of laundering", marker_color=MODEL,
+                hovertemplate="%{y}: %{x:.1%} of laundering<extra></extra>")
+    fig.update_layout(barmode="group")
+    fig.update_xaxes(tickformat=".0%")
+    fig.update_yaxes(showgrid=False)
+    return style(fig, height)
+
+
+def pattern_chart(height: int) -> go.Figure:
+    t = typ.assign(name=[("No named pattern" if x in ("Not in a named pattern", "UNATTRIBUTED") else typology_name(x))
+                         for x in typ.typology]).sort_values("laundering_txns")
+    fig = go.Figure(go.Bar(y=t.name, x=t.laundering_txns, orientation="h", marker_color=MODEL,
+                           text=[f"{v:,}" for v in t.laundering_txns], textposition="outside", cliponaxis=False,
+                           hovertemplate="%{y}: %{x:,} laundering transfers<extra></extra>"))
+    fig.update_yaxes(showgrid=False)
+    fig.update_xaxes(title="Laundering transfers, test days")
+    return style(fig, height, legend=False)
+
+
+def psi_heatmap(height: int) -> go.Figure:
+    fd = fdrift.copy()
+    order = fd.groupby("label").psi.max().sort_values(ascending=False).index.tolist()
+    dates = sorted(fd.date.unique())
+    ver = fd.groupby("date").version.first() if "version" in fd.columns else {}
+    x = [f"{day(d_)} · {ver[d_]}" if len(ver) else day(d_) for d_ in dates]
+    piv = fd.pivot_table(index="label", columns="date", values="psi").reindex(index=order, columns=dates)
+    lo, hi = LIMITS["psi"]
+    band = piv.map(lambda v: np.nan if pd.isna(v) else (0 if v < lo else 1 if v < hi else 2))
+    fig = go.Figure(go.Heatmap(z=band.to_numpy(), x=x, y=order, text=piv.map(lambda v: f"{v:.2f}").to_numpy(),
+                               texttemplate="%{text}", textfont=dict(size=11, color="#0b0b0b"), zmin=0, zmax=2, showscale=False,
+                               colorscale=[[0, "#e6f4e6"], [0.33, "#e6f4e6"], [0.34, "#fbe8bd"], [0.66, "#fbe8bd"],
+                                           [0.67, "#f5c9c9"], [1, "#f5c9c9"]], xgap=2, ygap=2,
+                               hovertemplate="%{y} · %{x}<br>PSI %{text}<extra></extra>"))
+    fig.update_yaxes(autorange="reversed", showgrid=False)
+    fig.update_xaxes(side="top", showgrid=False)
+    return style(fig, height, legend=False)
+
+
+def bins_chart(feature_label: str, date: str, height: int) -> go.Figure:
+    b = fbins[(fbins.label == feature_label) & (fbins.date == date)].sort_values("bin")
+    rng_txt = [f"{lo:,.3g} to {hi:,.3g}" for lo, hi in zip(b.lo, b.hi)]
+    fig = go.Figure()
+    fig.add_bar(x=b.bin, y=b.ref_share, name="Reference (live model's training days)", marker_color=RULES,
+                customdata=rng_txt, hovertemplate="Decile %{x} (%{customdata}): %{y:.1%}<extra></extra>")
+    fig.add_bar(x=b.bin, y=b.cur_share, name=f"{day(date)}", marker_color=MODEL,
+                customdata=np.stack([rng_txt, b.contribution], axis=-1),
+                hovertemplate="Decile %{x} (%{customdata[0]}): %{y:.1%} · PSI contribution %{customdata[1]:.3f}<extra></extra>")
+    fig.update_layout(barmode="group")
+    fig.update_xaxes(title="Reference decile (feature value range in the hover)", dtick=1)
+    fig.update_yaxes(title="Share of transfers", tickformat=".0%")
+    return style(fig, height, hover="x unified")
+
+
+def score_chart(date: str, height: int) -> go.Figure:
+    b = sbins[sbins.date == date].sort_values("lo")
+    mid = (b.lo + b.hi) / 2
+    fig = go.Figure()
+    fig.add_bar(x=mid, y=b.ref_share, width=0.24, name="Reference (days the cut-off was set on)", marker_color=RULES,
+                hovertemplate="score 10^%{x:.2f}: %{y:.2%}<extra></extra>")
+    fig.add_bar(x=mid, y=b.share, width=0.24, name=day(date), marker_color=MODEL, customdata=b.laundering,
+                hovertemplate="score 10^%{x:.2f}: %{y:.2%} · %{customdata} laundering<extra></extra>")
+    cutoff = daily.set_index("date").cutoff.get(date) if "cutoff" in daily.columns else None
+    if cutoff is not None and pd.notna(cutoff):
+        fig.add_vline(x=float(np.log10(max(cutoff, 1e-7))), line=dict(color=STATUS["breach"], dash="dash", width=1),
+                      annotation_text=f"cut-off for {DEFAULT_BUDGET} a day", annotation_position="top left",
+                      annotation_font_color=INK_2)
+    fig.update_layout(barmode="overlay")
+    fig.update_traces(opacity=0.8)
+    fig.update_xaxes(title="Model score (log10)", tickvals=list(range(-7, 1)),
+                     ticktext=["≤1e-7", "1e-6", "1e-5", "1e-4", "0.001", "0.01", "0.1", "1"])
+    fig.update_yaxes(title="Share of transfers", type="log")
+    return style(fig, height, hover="x unified")
+
+
+def data_tab() -> None:
+    n_pass = int((dq.status == "pass").sum())
+    n_checked = int((dq.status != "info").sum())
+    kpi_row([
+        dict(label="Transfers", value=short(days_.transactions.sum()) if days_ is not None else "—",
+             delta=period(f"{days_.date.min()} to {days_.date.max()}") if days_ is not None else None, color="off",
+             help="IBM AML HI-Small, synthetic. Every transfer from 1 to 10 Sep 2022."),
+        dict(label="Laundering rate", value=pct(days_.laundering.sum() / days_.transactions.sum()) if days_ is not None else "—",
+             delta=f"{int(days_.laundering.sum()):,} laundering transfers" if days_ is not None else None, color="off",
+             help="Share of all transfers labelled as laundering by the simulator."),
+        dict(label="Features", value=str(len(sg)), delta="engineered from the ledger", color="off",
+             help="Engineered per transfer from the ledger, each from earlier data only."),
+        dict(label="Data checks", value=f"{n_pass} of {n_checked} pass", delta=f"{n_checked - n_pass} warnings", color="off",
+             help="Checks run on the ledger before modelling."),
+    ])
+    section("Dataset", "What comes in: transfers and laundering by day and split, and the mix on the test days.")
+    if days_ is not None:
+        a, b = st.columns(2)
+        with panel(a, "Transfers by day", "Colour = role in the split"):
+            show(volume_chart(280), "dt_volume")
+        with panel(b, "Laundering rate by day", "Share of each day's transfers labelled as laundering"):
+            show(rate_chart(280), "dt_rate")
+    a, b = st.columns(2)
+    with panel(a, "Payment format mix", "Test days · share of transfers against share of laundering"):
+        if seg is None:
+            pending()
+        else:
+            show(format_mix_chart(300), "dt_formats")
+    with panel(b, "Laundering by pattern", "Test days · laundering transfers by pattern in the patterns file"):
+        if typ is None:
+            pending()
+        else:
+            show(pattern_chart(300), "dt_patterns")
+
+    section("Feature engineering", "How each transfer becomes 33 model inputs. Every feature uses only transfers before it, "
+                                   "so nothing is learned from the future; the no-leakage validation test checks this.")
+    with st.container(border=True):
+        html = "<div class='a'>→</div>".join(
+            f"<div class='s'><div class='k'>{i + 1}</div><div class='n'>{escape(n)}</div><div class='t'>{escape(v)}</div></div>"
+            for i, (n, v) in enumerate(FE_STEPS))
+        st.markdown(f"<div class='fc-flow'>{html}</div>", unsafe_allow_html=True)
+    with panel(st.container(), "Feature catalogue", f"Every feature of the current model ({CURRENT}), in order of importance"):
+        cat = sg.sort_values("rank")
+        rows = [[FEATURE_NAMES.get(r.feature, r.label), r.group, *FEATURE_DOC.get(r.feature, ("", "", "")), f"#{r.rank}",
+                 f"{r.mean_abs_shap:.3f}"] for r in cat.itertuples()]
+        st.markdown(table_html(["Feature", "Group", "Definition", "Window", "Ledger fields", "Rank", "Importance"], rows,
+                               widths=[15, 9, 31, 15, 16, 6, 8]), unsafe_allow_html=True)
+
+    section("Distributions and drift", "How the inputs and the scores shift from the days the live model learned from. PSI "
+                                       "below 0.1 is stable, 0.1 to 0.25 is watch, above 0.25 is a breach.")
+    a, b = st.columns([1.3, 1])
+    with panel(a, "Feature drift by day", "PSI of every numeric feature against the training days of the model live that "
+                                          "day · green = stable, amber = watch, red = breach"):
+        n_f = fdrift.label.nunique()
+        show(psi_heatmap(60 + 21 * n_f), "dt_psi")
+    with b:
+        with panel(st.container(), "Largest drift: retrained against unchanged",
+                   "Largest feature PSI each test day · live model retrained daily against v1.0 unchanged"):
+            if vdays is None:
+                pending()
+            else:
+                show(drift_chart(300), "dt_drift")
+        with panel(st.container(), "Why the running counts drift",
+                   "Counts 'so far' grow every day by construction, so their distribution moves right even when behaviour "
+                   "does not; 24-hour and 1-hour windows do not."):
+            so_far = fdrift[fdrift.feature.astype(str).str.endswith("sofar")].groupby("label").psi.max()
+            windows = fdrift[fdrift.feature.astype(str).str.contains("_24h|_1h")].groupby("label").psi.max()
+            st.markdown(f"- **Running counts ('so far')**: largest PSI {so_far.max():.2f} ({so_far.idxmax()})\n"
+                        f"- **24-hour and 1-hour windows**: largest PSI {windows.max():.2f} ({windows.idxmax()})"
+                        if len(so_far) and len(windows) else "—")
+    a, b = st.columns(2)
+    with panel(a, "Feature distribution", "Pick a feature and a day · grey = reference (the live model's training days), "
+                                          "blue = the day · PSI is the sum of the bin contributions"):
+        if fbins is None:
+            pending()
+        else:
+            labels = fbins.groupby("label").contribution.sum().sort_values(ascending=False).index.tolist()
+            c1, c2 = st.columns(2)
+            feat = c1.selectbox("Feature", labels, key="dt_feat", label_visibility="collapsed")
+            dts = sorted(fbins.date.unique())
+            dsel = c2.selectbox("Day", dts, index=len(dts) - 1, key="dt_day", format_func=day, label_visibility="collapsed")
+            b_ = fbins[(fbins.label == feat) & (fbins.date == dsel)]
+            st.caption(f"PSI {b_.contribution.sum():.2f} on {day(dsel)} · model live that day: {b_.version.iloc[0]}"
+                       if len(b_) else "")
+            show(bins_chart(feat, dsel, 300), "dt_bins")
+    with panel(b, "Score distribution", "Pick a day · grey = reference (the days its cut-off was set on), blue = the day · "
+                                        "dashed = the cut-off for the default budget"):
+        if sbins is None:
+            pending()
+        else:
+            dts = sorted(sbins.date.unique())
+            dsel = st.selectbox("Day", dts, index=len(dts) - 1, key="dt_sday", format_func=day, label_visibility="collapsed")
+            show(score_chart(dsel, 330), "dt_scores")
+
+    section("Data quality", "Checks run on the ledger before modelling.")
+    with panel(st.container(), "Data checks", f"{n_pass} of {n_checked} pass · information rows describe the data"):
+        word = {"pass": ("ok", "Pass"), "warn": ("warn", "Warning"), "info": ("info", "Information")}
+        rows = [[str(r.check), num(r.value) if isinstance(r.value, (int, float, np.integer, np.floating)) else str(r.value),
+                 word.get(r.status, ("info", str(r.status)))] for r in dq.itertuples()]
+        st.markdown(table_html(["Check", "Result", "Status"], rows, status=2, widths=[60, 28, 12]), unsafe_allow_html=True)
 
 
 # ---------- Insights: what the evidence shows and the decision taken on each finding ----------
@@ -1082,7 +1341,7 @@ def analytical_insights() -> list[list]:
                         f"transfers than v1.0 left unchanged ({gain / base_:+.0%}, top {int(d.budget.iloc[0])} a day).",
                         "Keep daily retraining as the default, promoted on schedule." if gain > 0 else
                         "Review the retraining schedule: retraining did not improve detection.",
-                        "Ongoing monitoring (SR 11-7)", "Feature drift"])
+                        "Ongoing monitoring (SR 11-7)", "Feature drift, Data tab"])
     return out
 
 
@@ -1172,19 +1431,12 @@ def insights() -> None:
             show(importance_heatmap(imp, 60 + 21 * n_rows), "in_imp")
         else:
             pending()
-    with b:
-        with panel(st.container(), "Feature drift", "Largest feature PSI each test day · live model retrained daily against "
-                   "v1.0 unchanged"):
-            if vdays is None:
-                pending()
-            else:
-                show(drift_chart(300), "in_drift")
-        with panel(st.container(), "Detection by laundering pattern", f"{'Live record' if LIVE_REC else 'Test days'} · "
-                   f"{DEFAULT_BUDGET} alerts per day · criterion 30% per pattern"):
-            if typ is None:
-                pending()
-            else:
-                show(typology_chart(300), "in_typ")
+    with panel(b, "Detection by laundering pattern", f"{'Live record' if LIVE_REC else 'Test days'} · "
+               f"{DEFAULT_BUDGET} alerts per day · criterion 30% per pattern"):
+        if typ is None:
+            pending()
+        else:
+            show(typology_chart(max(320, 60 + 21 * n_rows)), "in_typ")
 
 
 def validation_monitoring() -> None:
@@ -1594,8 +1846,8 @@ def versions() -> None:
 
 # ---------- layout ----------
 view = st.segmented_control("View", VIEWS, key="view", on_change=keep, args=("view",), label_visibility="collapsed")
-if view in ("Overview", "Insights", "Alerts"):
+if view in ("Overview", "Data", "Insights", "Alerts"):
     st.caption(f"Live record {period(kpis.test_period)}: {LIVE_SEQ} · current model {CURRENT} · {budget:,} alerts a day"
                if LIVE_REC else f"Results for v1.0 at launch · test period {period(kpis.test_period)} · {budget:,} alerts a day")
-{"Introduction": introduction, "Overview": overview, "Insights": insights, "Alerts": alerts,
+{"Introduction": introduction, "Overview": overview, "Data": data_tab, "Insights": insights, "Alerts": alerts,
  "Documentation": documentation}[view]()
