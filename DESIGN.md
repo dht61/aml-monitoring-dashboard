@@ -173,11 +173,19 @@ description of the dataset last.
     the reference) against the reference; PSI is the sum of the bin contributions.
   - Score distribution: each day's scores against the days the live model's cut-off was set on, with the cut-off.
   - Why: a PSI number says that something moved; the distributions show what moved and how.
-- **Feature engineering:** a flow from ledger fields to engineering step (this transfer, USD conversion, time
-  windows, running history, first payments between accounts, network graph) to feature group, with each flow's width
-  the share of the current model's importance. A collapsible catalogue lists every feature with its step, definition,
-  window, ledger fields, rank and importance.
-  - Why: shows which engineering steps carry the signal, and what each input means and where it comes from.
+- **Feature engineering:** the univariate analysis used in model development documentation, on the training days.
+  - Information value by feature: each feature's standalone predictive power, with the standard bands (under 0.02
+    not predictive, 0.02 to 0.1 weak, 0.1 to 0.3 medium, above 0.3 strong) and its rank in the current model.
+  - Weight of evidence by bin: for a chosen feature, ln(share of laundering ÷ share of legitimate) in each bin
+    (deciles, or values or categories when few); above 0 is riskier than average.
+  - Interpretation: which features are strong on their own, and which rank high in the model but are weak alone, so
+    their value comes from combinations.
+  - Feature correlation: Spearman correlation between numeric features, and the redundant pairs (0.8 or more) as
+    candidates to combine or drop at the next model change.
+  - Feature catalogue: every feature with its group, transformation, definition, window, source fields, information
+    value and rank. It doubles as the lineage record: source fields to transformation to feature.
+  - Why: this is how engineered features are assessed and documented for model validation; a reviewer sees what each
+    input means, how strong it is, and where it overlaps with others.
 - **Dataset:** four compact cards: transfers and laundering rate by day, and on the test days the payment format mix
   and laundering by pattern.
 - **Data quality:** every check run on the ledger before modelling, with its result.

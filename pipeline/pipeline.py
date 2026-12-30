@@ -1382,6 +1382,62 @@ for f in num_top:
         drift.append({"date": dte, "feature": f, "label": LABEL[f], "psi": v, "band": band(v) if v is not None else None})
 write_dataset("feature_drift", drift, "PSI of the six most important numeric features, each test day vs the validation period. Under 0.1 stable, 0.1-0.25 watch, over 0.25 investigate.")
 
+# ----------------------------------------------------------------------------- feature analysis (training days)
+# Univariate analysis as in model development documentation: each feature binned on the training days (deciles, or its
+# values or categories when there are few), weight of evidence per bin (ln of the share of laundering over the share
+# of legitimate transfers, so above 0 = riskier) and information value; then Spearman correlation between features.
+yt_tr = y[tr]
+n_lau, n_leg = max(int(yt_tr.sum()), 1), max(int((yt_tr == 0).sum()), 1)
+woe_rows, iv_rows = [], []
+for f in FEATURES:
+    col = F.loc[tr, f]
+    groups = []
+    if f in CAT:
+        keys = col.astype(str).to_numpy()
+        top = list(pd.Series(keys).value_counts().index[:8])
+        keys = np.where(np.isin(keys, top), keys, "Other")
+        groups = [(k, None, None, keys == k) for k in top + (["Other"] if (keys == "Other").any() else [])]
+    else:
+        v = col.to_numpy(dtype=float)
+        miss = np.isnan(v)
+        u = np.unique(v[~miss])
+        if 0 < len(u) <= 10:
+            groups = [(f"{x:g}", float(x), float(x), (~miss) & (v == x)) for x in u]
+        elif len(u):
+            q = np.unique(np.quantile(v[~miss], np.linspace(0, 1, 11)))
+            e = q.copy()
+            e[0], e[-1] = -np.inf, np.inf
+            ix = np.clip(np.searchsorted(e, v, side="right") - 1, 0, len(e) - 2)
+            groups = [(str(k + 1), float(q[k]), float(q[k + 1]), (~miss) & (ix == k)) for k in range(len(e) - 1)]
+        if miss.any():
+            groups.append(("Missing", None, None, miss))
+    iv = 0.0
+    for name, lo, hi, m in groups:
+        nb = int(m.sum())
+        if not nb:
+            continue
+        lb = int(yt_tr[m].sum())
+        s_l, s_g = (lb + 0.5) / (n_lau + 0.5), (nb - lb + 0.5) / (n_leg + 0.5)
+        woe = float(np.log(s_l / s_g))
+        iv += (s_l - s_g) * woe
+        woe_rows.append({"feature": f, "label": LABEL[f], "bin": name, "lo": lo, "hi": hi, "n": nb, "laundering": lb,
+                         "rate": lb / nb, "share_laundering": lb / n_lau, "share_legitimate": (nb - lb) / n_leg,
+                         "woe": woe, "iv_part": (s_l - s_g) * woe})
+    iv_rows.append({"feature": f, "label": LABEL[f], "group": GROUP[f], "iv": iv, "missing_rate": float(col.isna().mean()),
+                    "bins": sum(1 for g in groups if g[3].any())})
+write_dataset("feature_woe", woe_rows, "Training days: each feature binned (deciles, or values or categories when few), with "
+              "transfers, laundering, laundering rate, weight of evidence (ln of share of laundering over share of legitimate; "
+              "above 0 = riskier) and the bin's part of the information value.")
+write_dataset("feature_iv", iv_rows, "Training days: information value of each feature (standalone predictive power; under "
+              "0.02 not predictive, 0.02-0.1 weak, 0.1-0.3 medium, over 0.3 strong) and its missing rate.")
+num_f = [f for f in FEATURES if f not in CAT]
+rng_fa = np.random.default_rng(SEED + 3)
+smp_fa = rng_fa.choice(np.where(tr)[0], size=min(200000, int(tr.sum())), replace=False)
+corr_m = pd.DataFrame({f: F[f].iloc[smp_fa].to_numpy(dtype=float) for f in num_f}).corr(method="spearman")
+corr_rows = [{"f1": a, "l1": LABEL[a], "f2": b, "l2": LABEL[b], "rho": None if pd.isna(corr_m.loc[a, b]) else float(corr_m.loc[a, b])}
+             for a in num_f for b in num_f]
+write_dataset("feature_corr", corr_rows, "Spearman correlation between numeric features on 200,000 random training transfers.")
+
 # ----------------------------------------------------------------------------- rules detail
 rule_rows = []
 n_hit = rule_hits.sum(axis=1)

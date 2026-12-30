@@ -140,6 +140,9 @@ ind = load_opt("indicators")         # red flags: lift and share of laundering o
 combos = load_opt("indicator_combos") # laundering rate by number of red flags firing
 fbins = load_opt("live_feature_bins") # each feature's reference deciles and the day's share in each
 sbins = load_opt("live_score_bins")   # each day's score distribution against the reference
+fiv = load_opt("feature_iv")          # information value of each feature on the training days
+fwoe = load_opt("feature_woe")        # weight of evidence of each feature's bins on the training days
+fcorr = load_opt("feature_corr")      # Spearman correlation between numeric features
 CURRENT = str(kpis.get("current_version", "v1.0")) if LIVE_REC else "v1.0"
 LIVE_SEQ = " → ".join(kpis["live_versions"]) if LIVE_REC else "v1.0"
 
@@ -977,42 +980,57 @@ HISTORY_DEPENDENT = {f for f, (st_, _) in FE_MAP.items() if st_ in (STEP_HIST, S
 PURE_WINDOW = {f for f, (st_, _) in FE_MAP.items() if st_ == STEP_WIN}
 
 
-def fe_sankey(height: int) -> go.Figure:
-    """Ledger fields -> engineering step -> feature group; width = share of the current model's importance."""
-    imp = dict(zip(sg.feature, sg.mean_abs_shap))
-    grp = dict(zip(sg.feature, sg.group.replace({"Graph": "Network"})))
-    total = sum(imp.values()) or 1
-    fields = ["Timestamp", "Sender", "Receiver", "Amount", "Currency", "Payment format", "Bank"]
-    steps = [STEP_DIRECT, STEP_USD, STEP_WIN, STEP_HIST, STEP_PAIR, STEP_NET]
-    groups = ["Transaction", "Velocity", "Network"]
-    nodes = fields + steps + groups
-    idx = {n_: i_ for i_, n_ in enumerate(nodes)}
-    links = collections.defaultdict(lambda: [0.0, []])
-    for f, (step, flds) in FE_MAP.items():
-        if f not in imp:
-            continue
-        v = imp[f] / total
-        for fl in flds:
-            links[(fl, step)][0] += v / len(flds)
-            links[(fl, step)][1].append(FEATURE_NAMES.get(f, f))
-        links[(step, grp[f])][0] += v
-        links[(step, grp[f])][1].append(FEATURE_NAMES.get(f, f))
-    gcol = {"Transaction": GROUP_COLORS["Transaction"], "Velocity": GROUP_COLORS["Velocity"], "Network": GROUP_COLORS["Graph"]}
-    keys = list(links)
-    fig = go.Figure(go.Sankey(
-        arrangement="snap",
-        node=dict(label=[f"{n_} ({sum(v for (a_, b_), (v, _) in links.items() if b_ == n_ or (a_ == n_ and n_ in fields)):.0%})"
-                         if n_ in groups or n_ in fields else n_ for n_ in nodes],
-                  color=["#c3c2b7"] * len(fields) + [MODEL_PALE] * len(steps) + [gcol[g_] for g_ in groups],
-                  pad=14, thickness=14, line=dict(width=0)),
-        link=dict(source=[idx[a_] for a_, _ in keys], target=[idx[b_] for _, b_ in keys],
-                  value=[links[k_][0] for k_ in keys],
-                  color=["rgba(42,120,214,0.18)" if b_ in steps else "rgba(0,0,0,0.10)" for _, b_ in keys],
-                  customdata=[", ".join(dict.fromkeys(links[k_][1])) for k_ in keys],
-                  hovertemplate="%{source.label} → %{target.label}<br>%{value:.1%} of importance<br>%{customdata}<extra></extra>")))
-    fig.update_layout(height=height, margin=dict(l=0, r=0, t=10, b=10), font=dict(size=12),
-                      paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)")
-    return fig
+IV_BANDS = [(0.02, "weak"), (0.10, "medium"), (0.30, "strong")]   # information value bands, standard in model development
+
+
+def iv_chart(height: int) -> go.Figure:
+    t = fiv.copy()
+    rank = dict(zip(sg.feature, sg["rank"]))
+    t["name"] = t.feature.map(FEATURE_NAMES).fillna(t.label)
+    t["grp"] = t.group.replace({"Graph": "Network"})
+    t = t.sort_values("iv")
+    fig = go.Figure()
+    for g_, c_ in (("Transaction", GROUP_COLORS["Transaction"]), ("Velocity", GROUP_COLORS["Velocity"]),
+                   ("Network", GROUP_COLORS["Graph"])):
+        u = t[t.grp == g_]
+        fig.add_bar(y=u.name, x=u.iv, orientation="h", name=g_, marker_color=c_,
+                    text=[f"{v:.2f} · #{rank.get(f, '—')}" for v, f in zip(u.iv, u.feature)], textposition="outside",
+                    cliponaxis=False, hovertemplate="%{y}: information value %{x:.3f}<extra></extra>")
+    for v_, name in IV_BANDS:
+        fig.add_vline(x=v_, line=dict(color=INK_2, dash="dot", width=1), annotation_text=name, annotation_position="top",
+                      annotation_font_color=INK_2)
+    fig.update_layout(barmode="overlay")
+    fig.update_yaxes(categoryorder="array", categoryarray=list(t.name), showgrid=False)
+    fig.update_xaxes(title="Information value", range=[0, t.iv.max() * 1.25])
+    return style(fig, height)
+
+
+def woe_chart(feature: str, height: int) -> go.Figure:
+    b = fwoe[fwoe.feature == feature].copy()
+    cat = feature in ("fmt", "cur_paid", "cur_recv")
+    b["name"] = b.bin if cat or b.lo.isna().all() else [
+        "Missing" if pd.isna(lo) else (f"{lo:,.3g}" if lo == hi else f"{lo:,.3g} to {hi:,.3g}") for lo, hi in zip(b.lo, b.hi)]
+    fig = go.Figure(go.Bar(x=b.name, y=b.woe, marker_color=[MODEL if w > 0 else RULES for w in b.woe],
+                           customdata=np.stack([b.n, b.rate, b.laundering], axis=-1),
+                           hovertemplate="%{x}: WoE %{y:+.2f}<br>%{customdata[0]:,} transfers · %{customdata[2]:,} laundering "
+                                         "(%{customdata[1]:.3%})<extra></extra>"))
+    fig.add_hline(y=0, line=dict(color=INK_2, width=1))
+    fig.update_xaxes(title="Bin" if cat else "Value range (training-day deciles)", type="category", tickangle=-30)
+    fig.update_yaxes(title="Weight of evidence")
+    return style(fig, height, legend=False)
+
+
+def corr_chart(height: int) -> go.Figure:
+    labels = list(dict.fromkeys(fcorr.l1))
+    names = [FEATURE_NAMES.get(f, l_) for f, l_ in dict(zip(fcorr.f1, fcorr.l1)).items()]
+    piv = fcorr.pivot_table(index="l1", columns="l2", values="rho").reindex(index=labels, columns=labels)
+    fig = go.Figure(go.Heatmap(z=piv.to_numpy(), x=names, y=names, zmin=-1, zmax=1, xgap=1, ygap=1,
+                               colorscale=[[0, "#eb6834"], [0.5, "#f1f0ec"], [1, MODEL]],
+                               colorbar=dict(title="rho", thickness=10, len=0.6),
+                               hovertemplate="%{y} · %{x}<br>Spearman %{z:+.2f}<extra></extra>"))
+    fig.update_yaxes(autorange="reversed", showgrid=False, tickfont=dict(size=10))
+    fig.update_xaxes(showgrid=False, tickangle=-45, tickfont=dict(size=10))
+    return style(fig, height, legend=False)
 
 
 def volume_chart(height: int) -> go.Figure:
@@ -1182,18 +1200,55 @@ def data_tab() -> None:
             dsel = st.selectbox("Day", dts, index=len(dts) - 1, key="dt_sday", format_func=day, label_visibility="collapsed")
             show(score_chart(dsel, 330), "dt_scores")
 
-    section("Feature engineering", "How each transfer becomes 33 model inputs. Every feature uses only transfers before it, "
-                                   "so nothing is learned from the future; the no-leakage validation test checks this.")
-    with panel(st.container(), "From ledger to features",
-               f"Ledger fields → engineering step → feature group · width = share of the current model's importance "
-               f"({CURRENT}) · hover a flow for its features"):
-        show(fe_sankey(420), "dt_sankey")
-    with st.expander(f"Feature catalogue: all {len(sg)} features, in order of importance"):
+    section("Feature engineering", "The engineered inputs, assessed on the training days: standalone predictive power, "
+                                   "risk by value range, and redundancy. Every feature uses only transfers before it.")
+    if fiv is None:
+        pending()
+    else:
+        a, b = st.columns([1.15, 1])
+        with panel(a, "Information value by feature", "Training days · standalone predictive power · dotted lines = weak, "
+                                                      "medium and strong · label = value · rank in the current model"):
+            show(iv_chart(60 + 20 * len(fiv)), "dt_iv")
+        with b:
+            with panel(st.container(), "Weight of evidence by bin",
+                       "Training days · ln(share of laundering ÷ share of legitimate) per bin · above 0 = riskier than average"):
+                order = fiv.sort_values("iv", ascending=False)
+                feat = st.selectbox("Feature", list(order.feature), key="dt_woe", label_visibility="collapsed",
+                                    format_func=lambda f: f"{FEATURE_NAMES.get(f, f)} · IV {order.set_index('feature').iv[f]:.2f}")
+                show(woe_chart(feat, 300), "dt_woe_chart")
+            with panel(st.container(), "Interpretation", "Standalone strength against contribution in the model"):
+                strong = fiv[fiv.iv >= IV_BANDS[2][0]]
+                weak = fiv.merge(sg[["feature", "rank"]], on="feature")
+                weak = weak[(weak.iv < IV_BANDS[1][0]) & (weak["rank"] <= 10)]
+                st.markdown(
+                    f"- **{len(strong)} features are strong on their own** (information value above {IV_BANDS[2][0]}): "
+                    + ", ".join(FEATURE_NAMES.get(f, f) for f in strong.sort_values("iv", ascending=False).feature) + ".\n"
+                    + (f"- **{len(weak)} features rank in the model's top ten but are weak on their own**: "
+                       + ", ".join(FEATURE_NAMES.get(f, f) for f in weak.feature)
+                       + ". Their value comes from combinations with other features, which a tree model captures."
+                       if len(weak) else "- Every top-ten feature in the model is also at least medium on its own."))
+    if fcorr is not None:
+        a, b = st.columns([1.6, 1])
+        n_num = fcorr.f1.nunique()
+        with panel(a, "Feature correlation", "Spearman correlation on 200,000 training transfers · numeric features"):
+            show(corr_chart(120 + 18 * n_num), "dt_corr")
+        with panel(b, "Redundant pairs", "Pairs with correlation of 0.8 or more · candidates to combine or drop at the next "
+                                         "model change"):
+            pairs = fcorr[(fcorr.f1 < fcorr.f2) & (fcorr.rho.abs() >= 0.8)].sort_values("rho", key=abs, ascending=False)
+            if len(pairs):
+                rows = [[FEATURE_NAMES.get(r.f1, r.l1), FEATURE_NAMES.get(r.f2, r.l2), f"{r.rho:+.2f}"] for r in pairs.itertuples()]
+                st.markdown(table_html(["Feature", "Feature", "Spearman"], rows, widths=[42, 42, 16]), unsafe_allow_html=True)
+            else:
+                st.caption("No pair at 0.8 or more.")
+    with panel(st.container(), "Feature catalogue", f"Every feature of the current model ({CURRENT}): transformation, "
+                                                    "definition, window, source fields, information value and rank"):
+        ivm = dict(zip(fiv.feature, fiv.iv)) if fiv is not None else {}
         cat = sg.sort_values("rank")
-        rows = [[FEATURE_NAMES.get(r.feature, r.label), FE_MAP.get(r.feature, ("", []))[0], *FEATURE_DOC.get(r.feature, ("", "", "")),
-                 f"#{r.rank}", f"{r.mean_abs_shap:.3f}"] for r in cat.itertuples()]
-        st.markdown(table_html(["Feature", "Step", "Definition", "Window", "Ledger fields", "Rank", "Importance"], rows,
-                               widths=[14, 13, 28, 13, 16, 6, 10]), unsafe_allow_html=True)
+        rows = [[FEATURE_NAMES.get(r.feature, r.label), r.group.replace("Graph", "Network"),
+                 FE_MAP.get(r.feature, ("", []))[0], *FEATURE_DOC.get(r.feature, ("", "", "")),
+                 f"{ivm[r.feature]:.2f}" if r.feature in ivm else "—", f"#{r.rank}"] for r in cat.itertuples()]
+        st.markdown(table_html(["Feature", "Group", "Transformation", "Definition", "Window", "Source fields", "IV", "Rank"],
+                               rows, widths=[13, 8, 13, 26, 12, 14, 6, 8]), unsafe_allow_html=True)
 
     section("Dataset", "What comes in: volume and laundering by day, and the mix on the test days.")
     cols = st.columns(4)
