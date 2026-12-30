@@ -158,23 +158,21 @@ Every card has a Details link to the page that explains it.
 What the evidence shows and the decision taken on each finding. Insights are findings that lead to a decision, not
 a second copy of the metrics.
 
-- **Findings, Actioned, Open, Top risk driver:** how many findings there are, how many have a decision already in
-  effect, how many remain open, and the live model's most important feature.
-- **Findings and decisions:** one row per finding: area, finding, decision, status (Actioned, Open, Recommended)
-  and where the evidence is. Every number in it is computed from the data, so it stays true when the data changes.
-  - Drift: running counts drift by construction, so the model is retrained daily (live drift against v1.0 left
-    unchanged). Actioned.
-  - Model design: no model change beat the live model, so the launch design is kept. Actioned.
-  - Network features: about a third of importance; PR-AUC falls sharply without them, so they are kept. Actioned.
-  - Payment format: most laundering is ACH and every alert at the default budget is ACH; laundering paid in other
-    formats is not detected. Accepted for this data, open for real data.
-  - Importance stability: the top features hold across retrains, mid-ranked ones move, so importance is recorded at
-    every retrain. Actioned.
-  - Threshold: F1 is highest at 300 a day, so that is the default. Actioned.
-  - Calibration: scores overstate probability, so they are used for ranking only. Open.
-  - Coverage: laundering outside the named patterns is rarely detected. Open.
-  - Baseline rules: two rules detect nothing and the best rule ranks low. Recommended for the baseline.
-  - Why: a reviewer wants to know what was learned and what was done about it, with the evidence one click away.
+- **Findings, High severity, Medium severity, Top risk driver:** how many findings there are by severity, and the
+  current model's most important feature.
+- **Findings and responses:** generated, not written. Every row is a failed validation test or a monitoring check
+  outside its limits. The limits are written once, like rules; the step from finding to decision follows a fixed
+  decision policy, the traffic-light escalation used in model monitoring and validation:
+  - Rating to severity: a failed test or a breach is High; a warning is Medium.
+  - Severity to response: High means escalate to the model owner and validation, put a mitigant in place now, and
+    require a remediation plan before any further material change. Medium means investigate, monitor at every run,
+    and remediate by the next periodic review.
+  - Check to mitigant: drift is addressed by retraining, calibration by restricting scores to ranking, a coverage gap
+    by a compensating control, data quality at source, and so on.
+  - Status from evidence: a finding stays open until the data shows the mitigant working (for drift, the retrained
+    live model drifting less than v1.0 left unchanged).
+  - Why: decisions follow a stated policy, so the same evidence always leads to the same response, and a reviewer can
+    check the policy instead of each decision.
 - **Feature importance by version:** a heatmap of the live versions in order (v1.0, then each promoted retrain), with
   every feature as a row, in the current model's order. Shade = mean absolute SHAP on the day the version was
   assessed, label = rank, and ↑ or ↓ when a feature moved 10 or more places since the previous version.
@@ -271,6 +269,8 @@ rules it is compared with.
     - Calibration gap.
     - Data quality: warnings from the checks run before modelling.
     - Unproductive rules: rules that caught nothing. A finding about the rules, not the model.
+    - Payment-format coverage: the lowest detection rate among payment formats with 20+ laundering transfers.
+    - Top-driver stability: features changed in the current model's top five since the previous version.
 - **Feature importance:** the current model's average SHAP effect of each feature over 20,000 transfers, coloured by group
   (transaction, velocity, graph).
   - Why: global explanation. It shows which kinds of evidence the model uses.

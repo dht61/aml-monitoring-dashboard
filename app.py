@@ -37,6 +37,8 @@ LIMITS = {
     "calibration": (0.10, 0.20),  # |predicted - actual| in score bands with 100+ transfers
     "data_checks": (1, 3),        # data-quality warnings
     "dead_rules": (1, 3),         # rules that caught nothing on the test days
+    "coverage": (0.30, 0.10),     # lowest detection among payment formats with 20+ laundering (lower is worse)
+    "drivers": (1, 3),            # features changed in the current model's top five since the previous version
 }
 
 st.set_page_config(page_title="Transaction Monitoring", page_icon="🔎", layout="wide")
@@ -304,6 +306,28 @@ def scorecard() -> list[dict]:
     out.append(dict(check="Data quality", value=f"{len(warns)} warnings", detail="; ".join(names).capitalize(),
                     limits=f"Warning at {LIMITS['data_checks'][0]}, breach at {LIMITS['data_checks'][1]}",
                     status=grade(len(warns), LIMITS["data_checks"])))
+    if seg is not None:
+        pf = seg[(seg.dimension == "Payment format") & (seg.laundering >= 20)]
+        if len(pf):
+            w = pf.loc[pf.recall.idxmin()]
+            warn_, breach_ = LIMITS["coverage"]
+            below = ", ".join(pf[pf.recall < warn_].segment)
+            out.append(dict(check="Payment-format coverage", value=pct(w.recall),
+                            detail=f"Lowest: {w.segment}" + (f"; below {warn_:.0%}: {below}" if below else ""),
+                            limits=f"Warning below {warn_:.0%}, breach below {breach_:.0%} (formats with 20+ laundering transfers)",
+                            status="breach" if w.recall < breach_ else "warn" if w.recall < warn_ else "ok"))
+    if steps is not None and "importance" in steps.columns:
+        prom = steps[(steps.kind != "Launch") & (steps.decision == "Adopted")]
+        if len(prom) >= 2 and isinstance(prom.iloc[-1].importance, list) and isinstance(prom.iloc[-2].importance, list):
+            cur5 = [f for f, _ in prom.iloc[-1].importance[:5]]
+            prev5 = [f for f, _ in prom.iloc[-2].importance[:5]]
+            gone, new = [f for f in prev5 if f not in cur5], [f for f in cur5 if f not in prev5]
+            out.append(dict(check="Top-driver stability", value=f"{len(new)} of 5 changed",
+                            detail=f"{prom.iloc[-2].version} to {prom.iloc[-1].version}" + (
+                                f": out {', '.join(FEATURE_NAMES.get(f, f) for f in gone)}; in {', '.join(FEATURE_NAMES.get(f, f) for f in new)}"
+                                if new else ""),
+                            limits=f"Warning at {LIMITS['drivers'][0]} change, breach at {LIMITS['drivers'][1]}",
+                            status=grade(len(new), LIMITS["drivers"])))
     dead = rules[~(rules.test_caught > 0)]
     out.append(dict(check="Unproductive baseline rules", value=f"{len(dead)} of {len(rules)}", detail=", ".join(dead.rule),
                     limits=f"Warning at {LIMITS['dead_rules'][0]}, breach at {LIMITS['dead_rules'][1]}",
@@ -500,7 +524,41 @@ CHECK_INFO = {
     "Calibration gap": "Largest gap between predicted and observed laundering rates in a score band.",
     "Data quality": "Warnings raised by the data checks run before modelling.",
     "Unproductive baseline rules": "Baseline rules that detected no laundering on the test days.",
+    "Payment-format coverage": "Lowest detection rate among payment formats with enough laundering to measure.",
+    "Top-driver stability": "Changes in the current model's five most important features since the previous version.",
 }
+
+# Decision policy: how a finding becomes a decision. The rating fixes the severity and response; the check fixes the
+# mitigant. Written once, like the limits; every finding below is generated from a check that is outside its limits.
+RESPONSE = {
+    "breach": ("High", "Escalate to the model owner and validation; mitigant in place now; remediation plan before any "
+                       "further material change"),
+    "warn": ("Medium", "Investigate and monitor at every run; remediate by the next periodic review"),
+}
+PERF = "Revalidate; assess a retrain or a challenger"
+COVER = "Compensating control for the gap (targeted rules or manual review); develop features for it"
+MITIGANT = {
+    "Calibration": "Use scores for ranking only; add a calibration step before they are read as probabilities",
+    "Calibration gap": "Use scores for ranking only; add a calibration step before they are read as probabilities",
+    "Typology coverage": COVER, "Payment-format coverage": COVER,
+    "Feature PSI": "Scheduled retraining; review the definition of the drifting feature",
+    "Score PSI": "Scheduled retraining; review the cut-off",
+    "PR-AUC": PERF, "Detection rate": PERF, "Out-of-time performance": PERF, "Daily stability": PERF,
+    "Peak alert volume": "Review the cut-off against investigator capacity",
+    "Within capacity": "Review the cut-off against investigator capacity",
+    "Data quality": "Correct at source and re-run the affected checks",
+    "Unproductive baseline rules": "Retire or retune the rules (baseline system)",
+    "Top-driver stability": "Model owner reviews the change in risk drivers before the next release",
+}
+
+
+def mitigation_status(key: str) -> tuple[str, str]:
+    """Evidence that the mitigant is working, where the data can show it; otherwise the finding stays open."""
+    if key == "Feature PSI" and vdays is not None:
+        d = vdays.sort_values("date").iloc[-1]
+        if d.live_psi < d.frozen_psi:
+            return "ok", f"Mitigant in place (retrained {d.live_psi:.2f} vs {d.frozen_psi:.2f} unchanged)"
+    return "warn", "Open"
 
 
 def lead(label: str, text: str) -> str:
@@ -511,12 +569,12 @@ def lead(label: str, text: str) -> str:
 def status_items() -> list[dict]:
     """Failed validation tests, then monitoring checks outside their limits (a failed test is not repeated as a check)."""
     failed = [] if vtests is None else [
-        dict(name=TEST_NAME.get(t.test, t.test), kind="Validation test", status="breach", word="Failed",
+        dict(key=t.test, name=TEST_NAME.get(t.test, t.test), kind="Validation test", status="breach", word="Failed",
              meaning=lead("Requirement", TEST_INFO.get(t.test, t.criterion)), result=t.result)
         for t in vtests.itertuples() if t.status == "fail"]
     same = {"Calibration gap": "Calibration"}
     tests_failed = {f["name"] for f in failed}
-    checks = [dict(name=CHECK_NAME.get(c["check"], c["check"]), kind="Monitoring check", status=c["status"],
+    checks = [dict(key=c["check"], name=CHECK_NAME.get(c["check"], c["check"]), kind="Monitoring check", status=c["status"],
                    word=STATUS_WORD[c["status"]], meaning=lead("Monitors", CHECK_INFO.get(c["check"], "")),
                    result=f"{c['value']} · {c['detail']}")
               for c in CHECKS if c["status"] != "ok" and same.get(c["check"]) not in tests_failed]
@@ -531,10 +589,12 @@ def findings_html(items: list[dict]) -> str:
         for i in items) + "</div>"
 
 
-def table_html(headers: list[str], rows: list[list], bold: int = 0, status: int | None = None) -> str:
-    """A plain HTML table; the `status` column holds (status key, word) and is coloured."""
+def table_html(headers: list[str], rows: list[list], bold: int = 0, status: int | tuple = ()) -> str:
+    """A plain HTML table; `status` columns hold (status key, word) and are coloured."""
+    status = (status,) if isinstance(status, int) else status
+
     def td(k, v):
-        if k == status:
+        if k in status:
             key, word = v
             return f"<td class='s' style='color:{STATUS[key]}'>{ICON[key]} {escape(word)}</td>"
         return f"<td class='n'>{escape(str(v))}</td>" if k == bold else f"<td>{escape(str(v))}</td>"
@@ -623,8 +683,8 @@ CHECK = {c_["check"]: c_ for c_ in CHECKS}
 TAB_SUMMARY = {
     "Overview": "Headline performance against the baseline rules at the selected budget, with the key risk drivers, "
                 "version history and open exceptions.",
-    "Insights": "Findings from the model and its versions and the decision taken on each: feature importance across "
-                "versions, drift and retraining, the alert threshold and detection by laundering pattern.",
+    "Insights": "Findings from failed tests and monitoring checks, each with a standard severity, response and mitigant, "
+                "and the evidence: feature importance across versions, drift, the alert threshold and coverage.",
     "Alerts": "A sample alert queue; for each alert, the red flags that triggered it (grounds for suspicion) and its "
               "SHAP score breakdown.",
     "Documentation": "The version history with the criteria and outcome of every change, validation tests and "
@@ -817,100 +877,37 @@ def typology_chart(height: int) -> go.Figure:
 
 
 def findings() -> list[list]:
-    """Each finding: area, what the evidence shows, the decision taken, status, and where the evidence is."""
-    out = []
-    if vdays is not None:
-        d = vdays.sort_values("date").iloc[-1]
-        out.append(["Drift", f"Running counts drift by construction: by {day(d.date, False)}, v1.0 left unchanged reaches a "
-                    f"feature PSI of {d.frozen_psi:.2f} ({d.frozen_psi_feature}).",
-                    f"Retrain daily on the latest four days, promoted on schedule; the live model's PSI that day is "
-                    f"{d.live_psi:.2f}. A redesign with 72-hour windows (v1.1) was assessed and not promoted.",
-                    ("ok", "Actioned"), "Feature drift, below"])
-    if steps is not None:
-        mc = steps[steps.kind == "Model change"]
-        parts = [f"{str(r.change).split(': ', 1)[-1]}, {r.pr_auc - r.live_pr_auc:+.3f} PR-AUC (criterion: {r.rule})"
-                 for r in mc.itertuples()]
-        out.append(["Model design", "No design change outperformed the live model on its assessment day: " + "; ".join(parts) + ".",
-                    "Keep gradient boosting with the launch settings and features; revisit at the next model review.",
-                    ("ok", "Actioned"), "Version history, Documentation"])
-    if vtests is not None:
-        share = sg.groupby("group").mean_abs_shap.sum() / sg.mean_abs_shap.sum()
-        g = vtests.set_index("test").result
-        out.append(["Features", f"Network features carry {share.get('Graph', 0):.0%} of total importance; without them PR-AUC "
-                    f"falls from {g.get('Graph features add value', '')}.",
-                    "Keep the network features (PageRank, counterparties, pass-through).", ("ok", "Actioned"),
-                    "Validation tests, Documentation"])
-    if seg is not None:
-        pf = seg[seg.dimension == "Payment format"]
-        ach, other = pf[pf.segment == "ACH"], pf[pf.segment != "ACH"]
-        if len(ach):
-            a_ = ach.iloc[0]
-            keep = vtests.set_index("test").result.get("Not reliant on one feature", "") if vtests is not None else ""
-            other_txt = ("not detected" if other.caught.sum() == 0
-                         else f"detected at {other.caught.sum() / other.laundering.sum():.0%}")
-            out.append(["Features", f"Payment format dominates: {a_.laundering / pf.laundering.sum():.0%} of test laundering is ACH, "
-                        f"a quirk of the simulator, and {pct(a_.alerts / max(pf.alerts.sum(), 1))} of alerts at {DEFAULT_BUDGET} a "
-                        f"day are ACH. Laundering in other formats ({int(other.laundering.sum())} transfers) is {other_txt}.",
-                        f"Accepted for this dataset (without payment format, PR-AUC moves from {keep}). On real data the "
-                        "dependence would be challenged before approval and detection reported by payment format.",
-                        ("warn", "Open"), "Validation tests, Documentation"])
-    imp = lineage_importance()
-    if imp:
-        rk = ranks(imp)
-        vers = list(imp)
-        stable = [f for f in rk[vers[-1]] if all(rk[v].get(f, 99) <= 5 for v in vers)]
-        top = {f for v in vers for f, r in rk[v].items() if r <= 10}
-        swing = max(top, key=lambda f: max(rk[v].get(f, 99) for v in vers) - min(rk[v].get(f, 99) for v in vers))
-        lo, hi = min(rk[v][swing] for v in vers), max(rk[v][swing] for v in vers)
-        out.append(["Features", (f"{', '.join(FEATURE_NAMES.get(f, f) for f in stable)} stay in the top five in every live "
-                    "version; " if stable else "No feature stays in the top five in every live version; ") +
-                    f"mid-ranked features move between retrains, e.g. {FEATURE_NAMES.get(swing, swing)} between #{lo} and #{hi}.",
-                    "Record feature importance at every retrain; a change in the top five triggers a review.",
-                    ("ok", "Actioned"), "Feature importance by version, below"])
-    m = op_launch[(op_launch.method == "model") & (op_launch.budget_per_day == DEFAULT_BUDGET)].iloc[0]
-    f1 = 2 * m.valid_precision * m.valid_recall / (m.valid_precision + m.valid_recall)
-    out.append(["Threshold", f"On validation, F1 is highest at {DEFAULT_BUDGET} alerts a day ({f1:.2f}: {pct(m.valid_precision)} "
-                f"precision, {pct(m.valid_recall)} recall).",
-                f"Default budget of {DEFAULT_BUDGET} alerts a day; the score cut-off is set on validation and held for the test days.",
-                ("ok", "Actioned"), "Threshold decision, below"])
-    cal = CHECK["Calibration gap"]
-    out.append(["Calibration", f"Scores overstate the probability of laundering ({cal['detail'].lower()}); the calibration test fails.",
-                "Use scores for ranking only; add a calibration step before scores are shown as probabilities.",
-                ("warn", "Open"), "Validation tests, Documentation"])
-    if typ is not None:
-        unnamed = typ[typ.typology.isin(["Not in a named pattern", "UNATTRIBUTED"])]
-        named = typ[~typ.typology.isin(["Not in a named pattern", "UNATTRIBUTED"])]
-        if len(unnamed):
-            u = unnamed.iloc[0]
-            out.append(["Coverage", f"Laundering outside the named patterns ({int(u.laundering_txns)} transfers, "
-                        f"{u.laundering_txns / typ.laundering_txns.sum():.0%} of test laundering) is detected at {u.model_recall:.0%}; "
-                        f"named patterns at {named.model_recall.min():.0%} to {named.model_recall.max():.0%}.",
-                        "Develop features for activity outside known typologies; report detection by typology at each review.",
-                        ("warn", "Open"), "Detection by laundering pattern, below"])
-    dead = rules[~(rules.test_caught > 0)]
-    best = rules.loc[rules.test_caught.idxmax()]
-    out.append(["Baseline rules", f"{len(dead)} of {len(rules)} baseline rules detected nothing ({', '.join(dead.rule)}); "
-                f"{best.rule} detected the most laundering on test ({num(best.test_caught)}) but ranks low on its training hit rate.",
-                "For the baseline: retire the unproductive rules and rank rules on recent performance.",
-                ("warn", "Recommended"), "Baseline rules, Documentation"])
-    return out
+    """Every failed validation test and monitoring check outside its limits, with severity, response, mitigant and
+    status from the decision policy. High first."""
+    rows = []
+    for it in status_items():
+        sev, resp = RESPONSE.get(it["status"], RESPONSE["warn"])
+        rows.append([(it["status"], sev), it["name"], it["kind"], it["result"], resp,
+                     MITIGANT.get(it["key"], "Revalidate before further use"), mitigation_status(it["key"])])
+    return sorted(rows, key=lambda r: r[0][0] != "breach")
 
 
 def insights() -> None:
     rows = findings()
-    n_done = sum(r[3][1] == "Actioned" for r in rows)
+    n_high = sum(r[0][1] == "High" for r in rows)
     imp = lineage_importance()
     top = (CURRENT, sg.sort_values("rank").iloc[0].label) if len(sg) else None
     kpi_row([
-        dict(label="Findings", value=str(len(rows)), help="What the launch validation and the version timeline show."),
-        dict(label="Actioned", value=str(n_done), help="Findings with a decision already in effect."),
-        dict(label="Open", value=str(len(rows) - n_done), help="Findings that need further work, or a recommendation for the baseline."),
+        dict(label="Findings", value=str(len(rows)), help="Failed validation tests and monitoring checks outside their limits."),
+        dict(label="High severity", value=str(n_high), help="Failed tests and breaches: escalation and a mitigant now."),
+        dict(label="Medium severity", value=str(len(rows) - n_high), help="Warnings: investigate, remediate by the next review."),
         dict(label="Top risk driver", value=top[1] if top else "—", delta=f"current model {top[0]}" if top else None, color="off",
              help="The most important feature of the live model, by mean absolute SHAP."),
     ])
-    with panel(st.container(), "Findings and decisions",
-               "What the evidence shows, the decision taken on each finding, and where the evidence is"):
-        st.markdown(table_html(["Area", "Finding", "Decision", "Status", "Evidence"], rows, status=3), unsafe_allow_html=True)
+    with panel(st.container(), "Findings and responses",
+               "Every failed validation test and monitoring check outside its limits · severity, response and mitigant follow "
+               "the decision policy below"):
+        st.markdown(table_html(["Severity", "Check", "Source", "Result", "Response", "Mitigant", "Status"], rows, bold=1,
+                               status=(0, 6)), unsafe_allow_html=True)
+        st.caption("**Decision policy.** A failed validation test or a breach is rated High: " + RESPONSE["breach"][1].lower()
+                   + ". A warning is rated Medium: " + RESPONSE["warn"][1].lower() + ". The mitigant depends on the check: "
+                   "drift is addressed by retraining, calibration by restricting scores to ranking, a coverage gap by a "
+                   "compensating control. A finding stays open until the data shows the mitigant working.")
     a, b = st.columns([1.2, 1])
     n_rows = len({f for rr in ranks(imp).values() for f in rr}) if imp else 0
     with panel(a, "Feature importance by version", "All features, in the current model's order · shade = mean absolute SHAP · "
