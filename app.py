@@ -132,7 +132,8 @@ def typology_name(t: str) -> str:
 
 
 queue["typology"] = queue.typology.map(typology_name)
-rules["rule"] = rules.rule.replace({"Dormant then active": "Dormant reactivation", "Large first payment": "Large new payee"})
+RULE_RENAME = {"Dormant then active": "Dormant reactivation", "Large first payment": "Large new payee"}
+rules["rule"] = rules.rule.replace(RULE_RENAME)
 DQ_NAMES = {"Exact duplicate rows": "duplicates", "Days after 2022-09-10 removed": "tail days dropped"}
 
 BUDGETS = sorted(int(b) for b in op.budget_per_day.unique())
@@ -675,6 +676,23 @@ def documentation() -> None:
     rules_table()
 
 
+# What each rule stands for and which model features / ledger fields it reads (see RULE_FAMILIES in the pipeline).
+RULE_DOC = {
+    "Fan-out": ("One account pays many new accounts in a short time: money split up to move it on.",
+                "s_new_payees_24h", "Sender, Receiver, Timestamp"),
+    "Fan-in": ("Many new accounts pay one account: money gathered from mules.",
+               "r_new_payers_24h", "Sender, Receiver, Timestamp"),
+    "Rapid pass-through": ("Money arrives and goes straight out to someone new: the account is only a stop on the way.",
+                           "s_secs_since_prev_in, first_pair", "Sender, Receiver, Timestamp"),
+    "Large new payee": ("A very large first payment to someone the sender has never paid.",
+                        "first_pair, log_amount_usd", "Sender, Receiver, Amount, Currency"),
+    "Dormant reactivation": ("An account quiet for days suddenly pays someone new: often a bought or borrowed account.",
+                             "s_secs_since_prev_out, first_pair", "Sender, Receiver, Timestamp"),
+    "Large cross-currency": ("A very large payment that converts currency: value moved across borders.",
+                             "cross_currency, log_amount_usd", "Amount, Payment currency, Receiving currency"),
+}
+
+
 def rules_table() -> None:
     rank = dict(zip(sg.feature, sg["rank"]))
 
@@ -682,23 +700,27 @@ def rules_table() -> None:
         return ", ".join(f"{FEATURE_NAMES.get(c, c)} (#{rank[c]})" if c in rank else FEATURE_NAMES.get(c, c)
                          for c in codes.split(", "))
 
+    tuning = load_opt("rule_tuning")
+    tried = {}
+    if tuning is not None:
+        tuning["rule"] = tuning.rule.replace(RULE_RENAME)
+        tried = {r: ", ".join(f"{k:g}" for k in g.k) for r, g in tuning.groupby("rule", sort=False)}
+    doc = [RULE_DOC.get(r, ("", "", "")) for r in rules.rule]
     with st.container(border=True):
         card_head("Rules and the data they read",
                   "Setting: the most precise on the training days that still fires on 1 in 10,000 transfers · "
                   "# = the same fact's rank among the model's features · test: every rule on, no budget")
-        view = pd.DataFrame({"Rule": rules.rule, "Fires when": rules.scenario})
-        if "reads" in rules:
-            view["Reads (model features)"] = rules.reads.map(reads)
-            view["Ledger fields"] = rules.fields
-            view["Settings tried"] = rules.tried
-        view["Hit rate, training"] = rules.train_precision.map(pct)
-        view["Fires / day, test"] = rules.test_hits_per_day.map(num)
-        view["Caught, test"] = rules.test_caught.map(num)
-        view["Hit rate, test"] = rules.test_precision.map(pct)
-        view["Status"] = rules.status
+        view = pd.DataFrame({
+            "Rule": rules.rule, "Stands for": [d[0] for d in doc], "Fires when": rules.scenario,
+            "Reads (model features)": [reads(d[1]) for d in doc], "Ledger fields": [d[2] for d in doc],
+            "Settings tried": rules.rule.map(tried).fillna("—"),
+            "Hit rate, training": rules.train_precision.map(pct), "Fires / day, test": rules.test_hits_per_day.map(num),
+            "Caught, test": rules.test_caught.map(num), "Hit rate, test": rules.test_precision.map(pct),
+            "Status": rules.status,
+        })
         tc = st.column_config.TextColumn
         st.dataframe(view, hide_index=True, column_config={
-            "Fires when": tc(width="large"), "Reads (model features)": tc(width="large"),
+            "Stands for": tc(width="large"), "Fires when": tc(width="large"), "Reads (model features)": tc(width="large"),
             "Hit rate, training": tc(help="Share of the rule's alerts that were laundering"),
             "Status": tc(help="Keep at a 2%+ test hit rate, tune at 0.5-2%, else a candidate to retire (illustrative)")})
 

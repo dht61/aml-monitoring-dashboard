@@ -22,7 +22,7 @@ Every page has the same layout: a row of four headline numbers, then a grid of c
     rules for each version, the live model against v1.0 never changed, the version log, and each version's detail
     and report.
   - Then explainability (SHAP importance and summary), how the model works, and the model card.
-  - Then the rules it is compared with: when each fires, the features and ledger fields it reads, how its setting
+  - Then the rules it is compared with: what each stands for, when it fires, the features and ledger fields it reads, how its setting
     was picked, and how it did on test.
 
 The sidebar sets the daily alert budget.

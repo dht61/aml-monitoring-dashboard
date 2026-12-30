@@ -205,8 +205,8 @@ Control first (the version story), then explanation, then the model itself and t
   environment, and the fingerprints of the data, model and code.
   - Why: the standard one-page record, and what makes every number reproducible.
 - **Rules and the data they read:** the six rules the model is compared with, one row each:
-  - When it fires, the model features it reads (with each one's rank in the model), and the ledger fields behind
-    them.
+  - What it stands for (the laundering behaviour it targets), when it fires, the model features it reads (with each
+    one's rank in the model), and the ledger fields behind them.
   - The settings tried and how one was picked: the most precise on the training days that still fires on 1 in
     10,000 transfers.
   - Its hit rate on training, and on test how often it fires, what it catches, its hit rate and a status (keep,
