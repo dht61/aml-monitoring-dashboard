@@ -469,7 +469,7 @@ def progression_chart(metric: str, height: int, labels: bool = True) -> go.Figur
         marker=dict(size=13, symbol=[KIND[k][0] for k in st_.kind], color=[MODEL if o else RULES for o in ok],
                     line=dict(color="white", width=1.5)),
         text=[f"{v:.2f}" if pd.notna(v) else "" for v in st_[metric]], textposition="top center",
-        customdata=np.stack([st_.kind, st_.change, st_.outcome], axis=-1),
+        customdata=np.stack([[KIND[k][1] for k in st_.kind], st_.change, st_.outcome], axis=-1),
         hovertemplate="%{x} · %{customdata[0]}<br>%{customdata[1]}<br>%{y:.3f} · %{customdata[2]}<extra></extra>")
     if metric == "psi":
         fig.add_hline(y=LIMITS["psi"][1], line=dict(color=INK_2, dash="dash", width=1), annotation_text=f"breach {LIMITS['psi'][1]}",
