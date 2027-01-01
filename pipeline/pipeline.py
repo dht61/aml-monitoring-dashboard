@@ -30,7 +30,7 @@ import scipy.sparse as sp
 import shap
 from sklearn.ensemble import HistGradientBoostingClassifier
 from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import average_precision_score, roc_auc_score, precision_recall_curve
+from sklearn.metrics import average_precision_score, roc_auc_score, precision_recall_curve, roc_curve
 from sklearn.preprocessing import StandardScaler
 
 DAY, HOUR = 86400, 3600
@@ -1008,10 +1008,9 @@ if LIVE:
     write_dataset("live_shap_points", pts_l, f"Beeswarm data for the current model {live_ver}: per top-8 feature, 400 transfers' "
                   "SHAP value and the feature value's percentile.")
 
-    # alert queue: a random 60 of the live record's alerts, each explained by the model live on its day
+    # alert queue: every alert of the live record at the default budget, each explained by the model live on its day
     al = np.where(te & flag_l)[0]
-    q_idx = rng_.choice(al, size=min(60, len(al)), replace=False)
-    q_idx = q_idx[np.argsort(-live_p[q_idx])]
+    q_idx = al[np.argsort(-live_p[al], kind="stable")]
     day_sorted = {d_: np.sort(live_p[dates == d_]) for d_ in test_days}
     phi_q = {}
     for d_ in test_days:
@@ -1038,7 +1037,9 @@ if LIVE:
         match = sorted(((ty, len(TYP_SIGNS[ty] & set(trig)) / len(TYP_SIGNS[ty])) for ty in NAMED if TYP_SIGNS[ty]),
                        key=lambda z: -z[1])
         reasons = [reason(mod.cols[j], raw_value(mod, ii, j), {"amount_usd": amt_usd[ii]}) for j in np.argsort(-ph) if ph[j] > 0][:3]
+        feats = {f"f_{c_}": (str(F[c_].iloc[ii]) if c_ in CAT else raw_value(mod, ii, j_)) for j_, c_ in enumerate(mod.cols)}
         queue_l.append({"alert_id": aid, "time": df.at[ii, "ts"].strftime("%Y-%m-%d %H:%M"), "version": record[d_]["version"],
+                        "date": d_, **feats,
                         "sender": f"{df.at[ii, 'from_bank']}-{df.at[ii, 'from_acct'][:4]}…",
                         "receiver": f"{df.at[ii, 'to_bank']}-{df.at[ii, 'to_acct'][:4]}…",
                         "amount_usd": amt_usd[ii], "payment_currency": df.at[ii, "cur_paid"], "format": df.at[ii, "fmt"],
@@ -1058,8 +1059,8 @@ if LIVE:
                             "shap": float(ph[j]), "base_value": float(base), "score_logit": float(base + ph.sum())})
         local_l.append({"alert_id": aid, "rank": 9, "feature": "other", "label": "All other features", "value": "",
                         "shap": float(ph.sum() - ph[order_l].sum()), "base_value": float(base), "score_logit": float(base + ph.sum())})
-    write_dataset("live_alert_queue", queue_l, "A random 60 of the live record's alerts at the default budget, each explained by "
-                  "the model live on its day: top 3 SHAP reasons, red flags (grounds for suspicion), matching typologies.")
+    write_dataset("live_alert_queue", queue_l, "Every alert of the live record at the default budget, each explained by the model "
+                  "live on its day: feature values, top 3 SHAP reasons, red flags (grounds for suspicion), matching typologies.")
     write_dataset("live_shap_local", local_l, "Per alert in the live queue: the 8 largest SHAP contributions of the model live "
                   "that day, plus 'all other features'.")
 
@@ -1206,6 +1207,28 @@ for b in range(len(edges) - 1):
         cal_rows.append({"bin": f"{edges[b]:g} to {min(edges[b + 1], 1):g}", "mean_predicted": pt[m].mean(),
                          "observed_rate": yt[m].mean(), "n": int(m.sum()), "laundering": int(yt[m].sum())})
 write_dataset("calibration", cal_rows, "Calibration on the test days: transfers grouped by predicted probability; mean prediction vs the share that really was laundering.")
+
+# ----------------------------------------------------------------------------- tuning curves (launch model)
+# ROC on validation and test (kept dense at low false-positive rates, where an alert budget operates), and alert
+# volume, detection and precision against the probability threshold; the chosen threshold gives the default budget
+# on validation.
+roc_rows = []
+for sname, m in (("valid", va), ("test", te)):
+    fpr_, tpr_, thr_ = roc_curve(y[m], p[m])
+    keep = np.unique(np.concatenate([np.searchsorted(fpr_, np.logspace(-6, 0, 300)), [0, len(fpr_) - 1]]).clip(0, len(fpr_) - 1))
+    roc_rows += [{"split": sname, "fpr": float(fpr_[i]), "tpr": float(tpr_[i]), "threshold": float(min(thr_[i], 1.0))} for i in keep]
+write_dataset("roc_curve", roc_rows, "ROC curve of the launch model on the validation and test days.")
+sweep = []
+for t_ in np.unique(np.concatenate([np.logspace(-5, 0, 80), [thr_m]])):
+    row = {"threshold": float(t_), "chosen": bool(t_ == thr_m)}
+    for sname, m, nd in (("valid", va, days_va), ("test", te, days_te)):
+        fl, yy = p[m] >= t_, y[m]
+        tp, al = int((fl & (yy == 1)).sum()), int(fl.sum())
+        row.update({f"{sname}_alerts_per_day": al / nd, f"{sname}_recall": tp / max(int(yy.sum()), 1),
+                    f"{sname}_precision": tp / al if al else None, f"{sname}_fpr": (al - tp) / max(int((yy == 0).sum()), 1)})
+    sweep.append(row)
+write_dataset("threshold_sweep", sweep, "Launch model: alerts per day, detection, precision and false-positive rate at each "
+              "probability threshold, on the validation and test days; 'chosen' is the threshold set for the default budget.")
 
 # ----------------------------------------------------------------------------- daily performance + score drift
 def band(v):
@@ -1443,6 +1466,48 @@ corr_m = pd.DataFrame({f: F[f].iloc[smp_fa].to_numpy(dtype=float) for f in num_f
 corr_rows = [{"f1": a, "l1": LABEL[a], "f2": b, "l2": LABEL[b], "rho": None if pd.isna(corr_m.loc[a, b]) else float(corr_m.loc[a, b])}
              for a in num_f for b in num_f]
 write_dataset("feature_corr", corr_rows, "Spearman correlation between numeric features on 200,000 random training transfers.")
+
+# ----------------------------------------------------------------------------- feature distributions by batch
+# One day is one batch here (in production, a week or a month). Per batch: quantiles of each numeric feature and the
+# share of each category; and drift of each batch against the previous batch (PSI on the previous batch's deciles).
+dates_all = df["date"].to_numpy()
+day_mask = {d: dates_all == d for d in days}
+fd_rows, fb_rows, bp_rows = [], [], []
+for f in FEATURES:
+    col = F[f]
+    for k, d in enumerate(days):
+        m = day_mask[d]
+        if f in CAT:
+            vc = col[m].astype(str).value_counts(normalize=True)
+            fd_rows += [{"feature": f, "label": LABEL[f], "date": d, "category": c_, "share": float(v_)} for c_, v_ in vc.head(8).items()]
+        else:
+            v = col[m].to_numpy(dtype=float)
+            ok = ~np.isnan(v)
+            q = np.quantile(v[ok], [0.05, 0.25, 0.5, 0.75, 0.95]) if ok.any() else [None] * 5
+            fd_rows.append({"feature": f, "label": LABEL[f], "date": d, "p05": q[0], "p25": q[1], "p50": q[2], "p75": q[3],
+                            "p95": q[4], "mean": float(v[ok].mean()) if ok.any() else None, "missing": float(1 - ok.mean())})
+        if not k:
+            continue
+        mp = day_mask[days[k - 1]]
+        if f in CAT:
+            a_ = col[mp].astype(str).value_counts(normalize=True)
+            b_ = col[m].astype(str).value_counts(normalize=True)
+            keys = sorted(set(a_.index) | set(b_.index))
+            pa = np.clip(np.array([a_.get(x, 0.0) for x in keys]), 1e-6, None)
+            pb = np.clip(np.array([b_.get(x, 0.0) for x in keys]), 1e-6, None)
+            v_psi, bl = float(np.sum((pb - pa) * np.log(pb / pa))), []
+        else:
+            ref, cur = col[mp].to_numpy(dtype=float), col[m].to_numpy(dtype=float)
+            ref, cur = ref[~np.isnan(ref)], cur[~np.isnan(cur)]
+            v_psi = psi(ref, cur) if len(ref) and len(cur) else None
+            bl = psi_bins(ref, cur) if len(ref) and len(cur) else []
+        bp_rows.append({"feature": f, "label": LABEL[f], "date": d, "previous": days[k - 1], "psi": v_psi})
+        fb_rows += [{"feature": f, "label": LABEL[f], "date": d, "previous": days[k - 1], **b_} for b_ in bl]
+write_dataset("feature_batches", fd_rows, "Per batch (one day): quantiles, mean and missing share of each numeric feature, and "
+              "the share of each category.")
+write_dataset("feature_batch_psi", bp_rows, "Drift of each feature in each batch against the previous batch (PSI).")
+write_dataset("feature_batch_bins", fb_rows, "Each batch against the previous batch: the previous batch's deciles, each side's "
+              "share and each bin's contribution to the PSI.")
 
 # ----------------------------------------------------------------------------- rules detail
 rule_rows = []
