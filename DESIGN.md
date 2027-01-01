@@ -237,6 +237,8 @@ Control first, then explanation, then the model and the rules benchmark.
 
 ## Changes after review (January 2027)
 
+Comment by comment in [REVIEW_RESPONSE.md](REVIEW_RESPONSE.md); every change by date in [CHANGELOG.md](CHANGELOG.md).
+
 - Introduction made specific: dataset description and observations, the feature engineering approach, and how the
   sample data simulates production; results and the version log removed from it.
 - Overview renamed Model Details, with two baselines (simulated industry, set by the user; simulated historical, v1.0

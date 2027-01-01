@@ -11,6 +11,7 @@ The result tabs show the live record: each test day scored by the model live tha
 way v1.0 was at launch. The launch evaluation of v1.0 is the evidence for the launch decisions.
 
 What each element means, why it is there and what was left out: [DESIGN.md](DESIGN.md).
+What changed and when: [CHANGELOG.md](CHANGELOG.md). The January 2027 review, comment by comment: [REVIEW_RESPONSE.md](REVIEW_RESPONSE.md).
 
 Every tab after the Introduction has the same layout: a row of four headline numbers, then a grid of cards of equal
 height.
