@@ -1,9 +1,11 @@
 """Headless smoke test: runs the app, opens every tab, changes the budget and the filters, checks nothing throws."""
+import json
 from pathlib import Path
 
 from streamlit.testing.v1 import AppTest
 
 APP = str(Path(__file__).resolve().parents[1] / "app.py")
+DATA = Path(__file__).resolve().parents[1] / "data"
 TABS = ("Model Details", "Data", "Model Tuning", "Alerts", "Documentation")
 CARDS = {"performance": "Model Tuning", "alerts": "Alerts", "explain": "Documentation", "versions": "Documentation",
          "status": "Documentation"}
@@ -55,7 +57,8 @@ def test_app_runs_and_reacts():
             assert "Candidates since launch" in [m.label for m in at.metric]
             keys = {w.key for w in at.selectbox}
             if "step" in keys:
-                for v in at.selectbox(key="step").options:   # every version's detail renders
+                vers = json.loads((DATA / "versions.json").read_text())["rows"]
+                for v in [r["version"] for r in vers]:        # every version's detail renders (raw names, see below)
                     at.selectbox(key="step").set_value(v).run()
                     ok(at)
         print("details:", title, "->", target, "pending panels:", len(at.info))
@@ -75,9 +78,12 @@ def test_app_runs_and_reacts():
     at.run()
     ok(at)
     if "dt_bfeat" in {w.key for w in at.selectbox}:
-        box = at.selectbox(key="dt_bfeat")      # options are display labels; select by position
-        box.select_index(len(box.options) - 1).run()
-        ok(at)
+        # set by raw name: AppTest formats the value with the app's format_func, so a display label fails
+        rows = json.loads((DATA / "feature_batch_psi.json").read_text())["rows"]
+        numeric = sorted({r["feature"] for r in rows} - {"fmt", "cur_paid", "cur_recv"})[0]
+        for f in (numeric, "fmt"):          # one numeric and one categorical feature
+            at.selectbox(key="dt_bfeat").set_value(f).run()
+            ok(at)
     at.session_state["view"] = "Model Tuning"
     at.run()
     ok(at)

@@ -29,8 +29,10 @@ REVIEW_RESPONSE.md maps the January 2027 review to its changes.
   previous run (288 alerts a day, 43.4% detection, 75% precision, PR-AUC 0.528). New data files: roc_curve,
   threshold_sweep, feature_batches, feature_batch_psi, feature_batch_bins; live_alert_queue now holds all 864 live
   alerts. Reports replaced by the new run's.
-- App test: the Data step passed a display label back to the feature selector; it now selects by position. The app
-  itself was unchanged.
+- App test: the Data step passed a display label back to the feature selector, and this Streamlit version's test
+  harness formats the value again, so labels (and selecting by position) fail. The test now sets the raw feature name,
+  one numeric and one categorical feature; the version loop on Documentation uses raw version names for the same
+  reason. The app itself was unchanged.
 - Introduction, Dataset: the 33 engineered features the model reads, in three groups (transaction 8, velocity 15,
   network 10), with what each group measures; counts read from the data.
 
