@@ -75,8 +75,8 @@ def test_app_runs_and_reacts():
     at.run()
     ok(at)
     if "dt_bfeat" in {w.key for w in at.selectbox}:
-        opts = at.selectbox(key="dt_bfeat").options
-        at.selectbox(key="dt_bfeat").set_value(opts[-1]).run()
+        box = at.selectbox(key="dt_bfeat")      # options are display labels; select by position
+        box.select_index(len(box.options) - 1).run()
         ok(at)
     at.session_state["view"] = "Model Tuning"
     at.run()

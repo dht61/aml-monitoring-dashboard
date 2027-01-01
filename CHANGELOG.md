@@ -25,6 +25,12 @@ REVIEW_RESPONSE.md maps the January 2027 review to its changes.
 - Pipeline: ROC curve and threshold sweep; per-batch feature distributions, batch-over-batch PSI and decile
   comparisons; every live alert with feature values, grounds and SHAP.
 - Records: this changelog and REVIEW_RESPONSE.md.
+- Pipeline rerun (14 cores) for the review data: every model, version decision and live-record figure matches the
+  previous run (288 alerts a day, 43.4% detection, 75% precision, PR-AUC 0.528). New data files: roc_curve,
+  threshold_sweep, feature_batches, feature_batch_psi, feature_batch_bins; live_alert_queue now holds all 864 live
+  alerts. Reports replaced by the new run's.
+- App test: the Data step passed a display label back to the feature selector; it now selects by position. The app
+  itself was unchanged.
 
 ## 2026-12-30
 
