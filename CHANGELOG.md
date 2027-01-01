@@ -31,6 +31,8 @@ REVIEW_RESPONSE.md maps the January 2027 review to its changes.
   alerts. Reports replaced by the new run's.
 - App test: the Data step passed a display label back to the feature selector; it now selects by position. The app
   itself was unchanged.
+- Introduction, Dataset: the 33 engineered features the model reads, in three groups (transaction 8, velocity 15,
+  network 10), with what each group measures; counts read from the data.
 
 ## 2026-12-30
 

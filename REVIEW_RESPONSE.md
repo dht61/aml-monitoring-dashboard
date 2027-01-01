@@ -12,8 +12,9 @@ translated here. Status is Done, Clarified (answered without a change) or Open.
 - **Comment:** replace the stage table (dates, transfers, laundering, purpose) with a description of the dataset: what
   the fields are and mean, what the label is, how many rows, the label rate.
   - **Change:** a Dataset panel with the source, size, laundering count and rate (about 1 in 1,100), what the label
-    means and how it differs from a bank's labels, and a table of every raw field and its meaning. The daily volumes
-    were removed, as a later comment found them unhelpful.
+    means and how it differs from a bank's labels, a table of every raw field and its meaning, and the 33 engineered
+    features the model reads, in their three groups (transaction 8, velocity 15, network 10), with a pointer to the
+    feature catalogue. The daily volumes were removed, as a later comment found them unhelpful.
   - **Where:** Introduction, Dataset.
   - **Status:** Done.
 - **Comment:** observations on the dataset: its characteristics and what stands out (imbalance, null fields).

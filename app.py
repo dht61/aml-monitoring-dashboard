@@ -860,6 +860,18 @@ def introduction() -> None:
             "matter reports, arrive late and cover only reviewed activity.\n"
             "- **Fields**: each row is one transfer between two accounts:")
         st.markdown(table_html(["Field", "Meaning"], [list(r) for r in RAW_FIELDS], widths=[38, 62]), unsafe_allow_html=True)
+        n_grp = fiv.group.value_counts().to_dict() if fiv is not None and "group" in fiv.columns else {}
+        n_feat = sum(n_grp.values()) if n_grp else 33
+        st.markdown(
+            f"- **Model inputs**: the fields are turned into {n_feat} engineered features per transfer, in three groups:\n"
+            f"    - **Transaction** ({n_grp.get('Transaction', 8)}): the transfer itself: amount in USD, payment format, "
+            "the two currencies, currency conversion, same bank, self-transfer and hour of day.\n"
+            f"    - **Velocity** ({n_grp.get('Velocity', 15)}): recent activity of the sender and receiver: payments and "
+            "values over the last hour, the last 24 hours and all history, time since previous activity, and the amount "
+            "against the sender's usual.\n"
+            f"    - **Network** ({n_grp.get('Graph', 10)}): the accounts' counterparties: first payment between the pair, "
+            "distinct and new counterparties, pass-through ratios and PageRank centrality.\n"
+            "- Each feature's definition is in the feature catalogue on the Data tab.")
     with panel(b, "Observations", "What stands out in the data, and how the approach handles it"):
         lines = [f"- **Severe class imbalance**: {pct(rate)} of transfers are laundering. Accuracy is uninformative, so the "
                  "model is judged by PR-AUC and by detection and precision at a fixed alert budget; no resampling is "
