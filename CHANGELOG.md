@@ -32,7 +32,9 @@ REVIEW_RESPONSE.md maps the January 2027 review to its changes.
 - App test: the Data step passed a display label back to the feature selector, and this Streamlit version's test
   harness formats the value again, so labels (and selecting by position) fail. The test now sets the raw feature name,
   one numeric and one categorical feature; the version loop on Documentation uses raw version names for the same
-  reason. The app itself was unchanged.
+  reason. The app itself was unchanged. The full app test now passes on the pushed code and data: every tab opens,
+  budget and industry-baseline changes, Data feature selection (numeric and categorical), Model Tuning and the Alerts
+  filters, with no pending panels.
 - Introduction, Dataset: the 33 engineered features the model reads, in three groups (transaction 8, velocity 15,
   network 10), with what each group measures; counts read from the data.
 
