@@ -1,10 +1,12 @@
-"""Headless smoke test: runs the app, opens every tab, changes the budget, checks nothing throws."""
+"""Headless smoke test: runs the app, opens every tab, changes the budget and the filters, checks nothing throws."""
 from pathlib import Path
 
 from streamlit.testing.v1 import AppTest
 
 APP = str(Path(__file__).resolve().parents[1] / "app.py")
-CARDS = {"performance": "Insights", "alerts": "Alerts", "explain": "Documentation", "versions": "Documentation", "status": "Documentation"}
+TABS = ("Model Details", "Data", "Model Tuning", "Alerts", "Documentation")
+CARDS = {"performance": "Model Tuning", "alerts": "Alerts", "explain": "Documentation", "versions": "Documentation",
+         "status": "Documentation"}
 
 
 def ok(at):
@@ -12,52 +14,74 @@ def ok(at):
 
 
 def test_app_runs_and_reacts():
-    at = AppTest.from_file(APP, default_timeout=120).run()
+    at = AppTest.from_file(APP, default_timeout=180).run()
     ok(at)
     assert at.session_state["view"] == "Introduction"
-    for target in ("Overview", "Data", "Insights", "Alerts", "Documentation"):   # each tab card opens its tab
+    for target in TABS:   # each tab card on the Introduction opens its tab
         at.session_state["view"] = "Introduction"
         at.run()
-        at.button(key=f"go_intro_{target.lower()}").click().run()
+        at.button(key=f"go_intro_{target.lower().replace(' ', '_')}").click().run()
         ok(at)
         assert at.session_state["view"] == target, target
-    at.session_state["view"] = "Overview"
+        print("opened:", target)
+    at.session_state["view"] = "Model Details"
     at.run()
     ok(at)
     labels = [m.label for m in at.metric]
-    assert labels == ["Alerts per day", "Detection rate", "False positive rate", "PR-AUC"], labels
+    assert labels == ["Detection rate", "Alert precision", "PR-AUC", "Against industry baseline"], labels
     first = {m.label: m.value for m in at.metric}
     print("default:", first)
-
+    at.number_input(key="industry_det").set_value(40).run()
+    ok(at)
     at.select_slider(key="budget").set_value(100).run()
     ok(at)
     second = {m.label: m.value for m in at.metric}
-    print("budget 100:", second)
-    assert second["Alerts per day"] != first["Alerts per day"]
+    print("budget 100, industry 40%:", second)
+    assert second["Detection rate"] != first["Detection rate"]
     for b in (5, 3000):
         at.select_slider(key="budget").set_value(b).run()
         ok(at)
+    at.select_slider(key="budget").set_value(300).run()
 
-    # each overview chart's Details button opens its page
+    # each Model Details card's Details button opens its tab
     for title, target in CARDS.items():
-        at.session_state["view"] = "Overview"
+        at.session_state["view"] = "Model Details"
         at.run()
         ok(at)
         at.button(key=f"go_{title}").click().run()
         ok(at)
         assert at.session_state["view"] == target, (title, at.session_state["view"])
-        keys = {w.key for w in at.selectbox}
-        if target == "Alerts":
-            at.selectbox(key="alert").set_value("A-002").run()
-            ok(at)
         if target == "Documentation":
             assert "Candidates since launch" in [m.label for m in at.metric]
-        if target == "Documentation" and "step" in keys:
-            for v in at.selectbox(key="step").options:   # every version's detail renders
-                at.selectbox(key="step").set_value(v).run()
-                ok(at)
-            print("versions:", at.selectbox(key="step").options)
-        print("opened:", target, "pending panels:", len(at.info))
+            keys = {w.key for w in at.selectbox}
+            if "step" in keys:
+                for v in at.selectbox(key="step").options:   # every version's detail renders
+                    at.selectbox(key="step").set_value(v).run()
+                    ok(at)
+        print("details:", title, "->", target, "pending panels:", len(at.info))
+
+    # Alerts: filters narrow the queue without errors
+    at.session_state["view"] = "Alerts"
+    at.run()
+    ok(at)
+    fmts = at.multiselect(key="al_fmt").options
+    if fmts:
+        at.multiselect(key="al_fmt").set_value([fmts[0]]).run()
+        ok(at)
+    print("alerts filtered:", [c.value for c in at.caption][:1])
+
+    # Data and Model Tuning selectors
+    at.session_state["view"] = "Data"
+    at.run()
+    ok(at)
+    if "dt_bfeat" in {w.key for w in at.selectbox}:
+        opts = at.selectbox(key="dt_bfeat").options
+        at.selectbox(key="dt_bfeat").set_value(opts[-1]).run()
+        ok(at)
+    at.session_state["view"] = "Model Tuning"
+    at.run()
+    ok(at)
+
 
 if __name__ == "__main__":
     test_app_runs_and_reacts()

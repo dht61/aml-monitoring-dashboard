@@ -15,27 +15,25 @@ What each element means, why it is there and what was left out: [DESIGN.md](DESI
 Every tab after the Introduction has the same layout: a row of four headline numbers, then a grid of cards of equal
 height.
 
-- **Introduction**: purpose, the data split, the approach, key results, the version history and a card for each tab.
-- **Overview**: alerts / day, detection rate, false positive rate, PR-AUC; the main charts (detection by budget,
-  alert outcomes, top drivers, versions, status). Each card's Details button opens the page behind it.
-- **Data**: the dataset by day and split, the feature engineering (pipeline and a catalogue of every feature),
-  feature and score distributions and drift, and the data-quality checks.
-- **Insights**: findings and decisions. Each finding (drift, model design, features, threshold, calibration,
-  coverage, baseline rules) with the decision taken and its status, then the evidence: feature importance across the
-  live versions, feature drift with and without retraining, the threshold decision and detection by laundering pattern.
-- **Alerts**: caught, missed, false positives, precision; the alert queue; for the selected alert, the red flags that
-  fired (grounds for suspicion) and its SHAP score breakdown.
-- **Documentation**: the versions as one story.
-  - Launch, then new data and model changes in the order they happened: a strip of version cards, the two decision
-    rules for each version, the live model against v1.0 left unchanged, the version log, and each version's detail
-    and report.
-  - Then validation and monitoring (the test register and the daily checks), explainability (SHAP importance and
-    summary), how the model works, and the model card.
-  - Then the baseline rules: a minimal rule set illustrating how a current system might operate. Each rule's
-    description, condition, features, ledger fields, thresholds tested, and precision and volume on test.
+- **Introduction**: the dataset (source, size, label, fields) and what stands out in it, the feature engineering
+  approach, and how ten days of sample data simulate a production cycle (time-ordered split, daily batches, a sliding
+  four-batch training window, walk-forward assessment).
+- **Model Details**: detection, precision and PR-AUC against two baselines (a simulated industry baseline set by the
+  user, default 30%, and a simulated historical baseline, v1.0 left unchanged); detection by budget, alert outcomes,
+  key risk drivers, version history and a status verdict.
+- **Data**: each feature's distribution per training batch and its drift against the previous batch, how each feature
+  is engineered (techniques, correlation, catalogue), the dataset, and the data-quality checks with the action taken.
+- **Model Tuning**: the ROC curve and the alert volume at each probability threshold, how the threshold was chosen,
+  the score distribution by batch, and the parameters that affect the model and the alert volume.
+- **Alerts**: every alert of the live record, filterable by payment format, red flag, outcome, model and feature, with
+  predicted and actual outcomes; for the selected alert, its grounds for suspicion and SHAP breakdown; the chosen
+  feature's distribution among the alerts.
+- **Documentation**: the version history, validation tests, monitoring checks and control findings, model drift,
+  explainability (SHAP, information value, weight of evidence, importance by version), the model card and the rules
+  benchmark.
 
 The sidebar sets the daily alert budget, then gives a one-line about and the specification (data, split, model,
-versions, baseline).
+versions, baselines).
 
 ## How versions are documented
 

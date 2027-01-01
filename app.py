@@ -143,6 +143,11 @@ sbins = load_opt("live_score_bins")   # each day's score distribution against th
 fiv = load_opt("feature_iv")          # information value of each feature on the training days
 fwoe = load_opt("feature_woe")        # weight of evidence of each feature's bins on the training days
 fcorr = load_opt("feature_corr")      # Spearman correlation between numeric features
+roc = load_opt("roc_curve")           # ROC of the launch model on validation and test
+sweep = load_opt("threshold_sweep")   # alerts, detection and precision at each probability threshold
+fbatch = load_opt("feature_batches")  # each feature's distribution per batch (one day)
+fbpsi = load_opt("feature_batch_psi") # drift of each batch against the previous batch
+fbbins = load_opt("feature_batch_bins")  # each batch's share in the previous batch's deciles
 CURRENT = str(kpis.get("current_version", "v1.0")) if LIVE_REC else "v1.0"
 LIVE_SEQ = " → ".join(kpis["live_versions"]) if LIVE_REC else "v1.0"
 
@@ -284,6 +289,14 @@ def at_budget(method: str, budget: int) -> pd.Series:
     return op[(op.method == method) & (op.budget_per_day == budget)].iloc[0]
 
 
+def at_hist(budget: int) -> pd.Series:
+    """Simulated historical baseline: v1.0, the best model trained before the period, left unchanged."""
+    return op_launch[(op_launch.method == "model") & (op_launch.budget_per_day == budget)].iloc[0]
+
+
+INDUSTRY_DEFAULT = 30   # simulated industry baseline: detection rate (%) at the same alert volume, set by the user
+
+
 def fp_rate(row: pd.Series):
     return row.false_alarms / row.test_alerts if row.test_alerts > 0 else np.nan
 
@@ -421,8 +434,10 @@ def pending() -> None:
 
 def budget_chart(metric: str, budget: int, height: int) -> go.Figure:
     fig = go.Figure()
-    for m, name, color in (("model", "Model", MODEL), ("rules", "Baseline rules", RULES)):
-        s = op[op.method == m].sort_values("budget_per_day")
+    series = [(op[op.method == "model"], "Model" + (" (live record)" if LIVE_REC else ""), MODEL),
+              (op_launch[op_launch.method == "model"], "Historical baseline (v1.0 unchanged)", RULES)]
+    for s, name, color in series:
+        s = s.sort_values("budget_per_day")
         fig.add_scatter(
             x=s.budget_per_day, y=s[metric], name=name, mode="lines+markers",
             line=dict(color=color, width=2.5), marker=dict(color=color, size=6),
@@ -433,6 +448,11 @@ def budget_chart(metric: str, budget: int, height: int) -> go.Figure:
         fig.add_scatter(x=cur.budget_per_day, y=cur[metric], mode="markers", showlegend=False, hoverinfo="skip",
                         marker=dict(color=color, size=12, line=dict(color="white", width=2)))
     fig.add_vline(x=budget, line=dict(color=INK_2, dash="dash", width=1))
+    if metric == "recall":
+        ind = st.session_state.get("industry_det", INDUSTRY_DEFAULT) / 100
+        fig.add_hline(y=ind, line=dict(color="#eb6834", dash="dot", width=1.5),
+                      annotation_text=f"industry baseline {ind:.0%}", annotation_position="bottom right",
+                      annotation_font_color="#eb6834")
     fig.update_xaxes(type="log", tickvals=[5, 10, 30, 100, 300, 1000, 3000], title="Alerts per day (log scale)")
     fig.update_yaxes(range=[0, 1.02], tickformat=".0%")
     return style(fig, height, hover="x unified")
@@ -465,7 +485,7 @@ with st.sidebar:
                               help="All figures on every tab update with this setting.")
     st.button("Reset", disabled=budget == DEFAULT_BUDGET,
               on_click=lambda: st.session_state.update(budget=DEFAULT_BUDGET))
-    _m, _r = at_budget("model", budget), at_budget("rules", budget)
+    _m, _r = at_budget("model", budget), at_hist(budget)
     st.caption("Alerts investigators can review per day.\n"
                + ("- Each live model's score cut-off is set on the days it was last assessed on (validation for v1.0, then "
                   "each retrain's assessment day) so that it yields this many alerts a day there.\n"
@@ -473,7 +493,7 @@ with st.sidebar:
                   if LIVE_REC else
                   "- A score cut-off is set on the validation days so that it yields this many alerts a day.\n"
                   "- The same cut-off is applied unchanged to the test days. At this budget the model raises ") +
-               f"{num(_m.test_alerts_per_day)} alerts a day and the rules {num(_r.test_alerts_per_day)}.\n"
+               f"{num(_m.test_alerts_per_day)} alerts a day and v1.0 unchanged {num(_r.test_alerts_per_day)}.\n"
                f"- Default {DEFAULT_BUDGET}: the best balance of precision and recall on validation.")
     st.divider()
     st.markdown("**About**")
@@ -491,19 +511,22 @@ with st.sidebar:
         spec.append(f"**Model** {CARD.get('Model type', '')} (scikit-learn) · {int(ADOPTED.features)} features · "
                     f"{int(ADOPTED.trees)} trees")
     spec += [f"**Versions** v1.0 at launch · live {LIVE_VERSION}",
-             f"**Baseline** {len(rules)} rules, thresholds tuned on the training days",
+             "**Baselines** simulated industry (user input) and historical (v1.0 unchanged)",
              "**Explainability** SHAP (TreeExplainer)"]
     st.caption("  \n".join(spec))
 
-m_row, r_row = at_budget("model", budget), at_budget("rules", budget)
+m_row, r_row, h_row = at_budget("model", budget), at_budget("rules", budget), at_hist(budget)
+st.session_state.setdefault("industry_det", INDUSTRY_DEFAULT)
 
 # ---------- header ----------
 st.markdown("## Transaction Monitoring")
 
 
-VIEWS = ["Introduction", "Overview", "Data", "Insights", "Alerts", "Documentation"]
+VIEWS = ["Introduction", "Model Details", "Data", "Model Tuning", "Alerts", "Documentation"]
 st.session_state.setdefault("view_prev", VIEWS[0])
 st.session_state.setdefault("view", st.session_state.view_prev)
+if st.session_state.view not in VIEWS:   # a session opened before the tabs were renamed
+    st.session_state.update(view=VIEWS[0], view_prev=VIEWS[0])
 
 
 def keep(key: str) -> None:
@@ -522,10 +545,10 @@ def details(target: str, key: str, label: str = "Details →") -> None:
 
 
 def outcomes_grid() -> None:
-    fa, fa_r = m_row.false_alarms, r_row.false_alarms
+    fa, fa_r = m_row.false_alarms, h_row.false_alarms
     cells = [
-        ("Detected", "ok", m_row.caught, m_row.recall, r_row.caught),
-        ("Missed", "err", m_row.missed, m_row.missed / N_LAUND, r_row.missed),
+        ("Detected", "ok", m_row.caught, m_row.recall, h_row.caught),
+        ("Missed", "err", m_row.missed, m_row.missed / N_LAUND, h_row.missed),
         ("False positive", "err", fa, fa / N_NORMAL, fa_r),
         ("Cleared", "ok", N_NORMAL - fa, (N_NORMAL - fa) / N_NORMAL, N_NORMAL - fa_r),
     ]
@@ -535,7 +558,7 @@ def outcomes_grid() -> None:
 
     def cell(label, cls, value, share, base) -> str:
         return (f"<div class='c {cls}'><div class='n'>{label}</div><div class='v'>{fmt(value)}</div>"
-                f"<div class='l'>{pct(share)} of row</div><div class='r'>Baseline {fmt(base)}</div></div>")
+                f"<div class='l'>{pct(share)} of row</div><div class='r'>Historical {fmt(base)}</div></div>")
 
     st.markdown(
         "<div class='fc-grid fc-cm'><div></div><div class='h'>Alerted</div><div class='h'>Not alerted</div>"
@@ -545,7 +568,7 @@ def outcomes_grid() -> None:
     )
 
 
-TEST_NAME = {"Beats current rules": "Outperforms baseline rules"}
+TEST_NAME = {"Beats current rules": "Outperforms rules benchmark"}
 TEST_INFO = {
     "Out-of-time performance": "Performance holds on days never used for any modelling decision.",
     "Beats current rules": "The model outperforms the baseline rules at the same alert budget.",
@@ -788,113 +811,205 @@ def section(title: str, sub: str) -> None:
 CHECK = {c_["check"]: c_ for c_ in CHECKS}
 
 
-# ---------- Introduction: what this is, the approach, the version story, and where each part is ----------
+# ---------- Introduction: the dataset, the approach, and how the sample data simulates production ----------
 TAB_SUMMARY = {
-    "Overview": "Headline performance against the baseline rules at the selected budget, with the key risk drivers, "
-                "version history and open exceptions.",
-    "Data": "The dataset by day and split, how the 33 features are engineered from the ledger, feature and score drift, "
-            "and the data-quality checks.",
-    "Insights": "What the analysis shows and the decision each supports (capacity, prioritisation, investigation, model "
-                "development, retraining), control findings with their responses, and feature importance across versions.",
-    "Alerts": "A sample alert queue; for each alert, the red flags that triggered it (grounds for suspicion) and its "
-              "SHAP score breakdown.",
-    "Documentation": "The version history with the criteria and outcome of every change, the threshold decision, "
-                     "validation tests and monitoring checks, explainability, the model card and the baseline rules.",
+    "Model Details": "Results of the live model against a simulated industry baseline and a historical baseline, the key "
+                     "risk drivers, the version history and the validation status.",
+    "Data": "Feature distributions by batch and drift between batches, how each feature is engineered, the dataset, and "
+            "the data-quality checks with the action taken on each.",
+    "Model Tuning": "The ROC curve and the alert volume at each probability threshold, how the threshold was chosen, the "
+                    "score distribution by batch, and the parameters that affect the model and the alert volume.",
+    "Alerts": "Every alert of the live record, filterable by payment format, red flag, outcome and feature; for the "
+              "selected alert, its grounds for suspicion and SHAP breakdown.",
+    "Documentation": "Version history, validation tests, monitoring checks and control findings, explainability "
+                     "(SHAP, information value, weight of evidence), the model card and the rules benchmark.",
 }
 SPLIT_USE = {"Burn-in": "Feature history only", "Train": "Model fitting", "Validation": "Threshold and tree count",
              "Test": "All reported results"}
+RAW_FIELDS = [
+    ("Timestamp", "Date and time of the transfer, to the minute"),
+    ("From bank, From account", "Sender's bank and account"),
+    ("To bank, To account", "Receiver's bank and account"),
+    ("Amount paid, Payment currency", "Amount and currency sent"),
+    ("Amount received, Receiving currency", "Amount and currency received"),
+    ("Payment format", "ACH, wire, cheque, credit card, cash, Bitcoin or reinvestment"),
+    ("Is Laundering", "Label: 1 if the transfer is part of a simulated laundering operation"),
+]
+
+
+def dq_value(prefix: str):
+    r = dq[dq.check.astype(str).str.startswith(prefix)]
+    return r.value.iloc[0] if len(r) else None
 
 
 def introduction() -> None:
-    section("Purpose", "A transaction-monitoring model for anti-money laundering, built on synthetic bank transfers. It ranks "
-                       "each day's transfers so investigators review the most likely laundering first, within a fixed daily "
-                       "alert budget, and is compared against a rules-based baseline.")
-    if days_ is not None:
-        cards = []
-        for role, g in days_.groupby("role", sort=False):
-            span = period(f"{g.date.min()} to {g.date.max()}") if len(g) > 1 else day(g.date.iloc[0], False)
-            cards.append(f"<div class='s'><div class='k'>{escape(role)}</div><div class='n'>{escape(span)}</div>"
-                         f"<div class='v'>{short(g.transactions.sum())} transfers · {int(g.laundering.sum()):,} laundering</div>"
-                         f"<div class='t'>{escape(SPLIT_USE.get(role, ''))}</div></div>")
-        with st.container(border=True):
-            card_head("Data", f"IBM AML HI-Small (synthetic) · {short(days_.transactions.sum())} transfers · about 1 in 1,000 "
-                              "is laundering · every feature uses only earlier data")
-            st.markdown(f"<div class='fc-flow'>{'<div class=a>→</div>'.join(cards)}</div>", unsafe_allow_html=True)
-
+    section("Purpose", "A transaction-monitoring model for anti-money laundering. It ranks each day's transfers so "
+                       "investigators review the most likely laundering first, within a fixed daily alert budget.")
+    n_rows = int(days_.transactions.sum()) if days_ is not None else 0
+    n_laund = int(days_.laundering.sum()) if days_ is not None else 0
+    rate = n_laund / n_rows if n_rows else 0
     a, b = st.columns(2)
-    n_feat = int(ADOPTED.features) if ADOPTED is not None else len(sg)
-    with panel(a, "Approach"):
+    with panel(a, "Dataset", "IBM Transactions for Anti Money Laundering, HI-Small: simulated multi-bank transfers "
+                             "(Altman et al., NeurIPS 2023)"):
         st.markdown(
-            f"- **Model**: gradient boosting (scikit-learn), selected for simplicity of use; {n_feat} features describing "
-            "the transfer, recent account activity and the payment network\n"
-            f"- **Baseline**: {len(rules)} rules representative of current monitoring, thresholds tuned on the training days\n"
-            "- **Alert threshold**: each live model's cut-off is set on the days it was last assessed on to produce the daily "
-            "alert budget, then applied unchanged to the next day\n"
-            "- **Explainability**: SHAP attributions and plain-language red flags for every alert\n"
-            "- **Versioning**: after launch, each test day brings a scheduled retrain, which always goes live with its changes "
-            "documented, and one model change, promoted only if it meets fixed criteria")
-    with panel(b, "Key results", f"{'Live record' if LIVE_REC else 'Test days'} · {DEFAULT_BUDGET} alerts a day"):
-        lines = [f"- **Detection**: {pct(kpis.model_recall)} of laundering, against {pct(kpis.rules_recall)} for the rules",
-                 f"- **Precision**: {pct(kpis.model_precision)} of alerts are laundering, against {pct(kpis.rules_precision)}"]
-        if vtests is not None:
-            failed = ", ".join(t.lower() for t in vtests[vtests.status == "fail"].test)
-            lines.append(f"- **Validation**: {N_PASS} of {len(vtests)} tests passed" + (f"; open findings: {failed}" if failed else ""))
-        if steps is not None and vdays is not None:
-            after = steps[steps.kind != "Launch"]
-            diff = vdays[vdays.live_version != "v1.0"]
-            better = int((diff.live_pr_auc > diff.frozen_pr_auc).sum())
-            rt, mc = after[after.kind == "Data refresh"], after[after.kind == "Model change"]
-            lines.append(f"- **Versioning**: {int((rt.outcome == 'Promoted').sum())} of {len(rt)} scheduled retrains and "
-                         f"{int((mc.outcome == 'Promoted').sum())} of {len(mc)} model changes promoted; the updated model "
-                         f"outperformed v1.0 left unchanged on {better} of {len(diff)} days")
+            "- **Source**: a simulated financial world in which some agents launder money through known patterns "
+            "(fan-out, fan-in, cycles and others); every transfer is labelled.\n"
+            + (f"- **Size**: {n_rows:,} transfers over {len(days_)} days ({period(f'{days_.date.min()} to {days_.date.max()}')}), "
+               f"of which {n_laund:,} are laundering: {pct(rate)}, about 1 in {1 / rate:,.0f}.\n" if n_rows else "")
+            + "- **Label**: Is Laundering. Synthetic ground truth; in a bank, labels come from investigations and suspicious "
+            "matter reports, arrive late and cover only reviewed activity.\n"
+            "- **Fields**: each row is one transfer between two accounts:")
+        st.markdown(table_html(["Field", "Meaning"], [list(r) for r in RAW_FIELDS], widths=[38, 62]), unsafe_allow_html=True)
+    with panel(b, "Observations", "What stands out in the data, and how the approach handles it"):
+        lines = [f"- **Severe class imbalance**: {pct(rate)} of transfers are laundering. Accuracy is uninformative, so the "
+                 "model is judged by PR-AUC and by detection and precision at a fixed alert budget; no resampling is "
+                 "needed because the budget, not a probability, sets the cut-off."]
+        miss = dq_value("Rows with a missing field")
+        if miss is not None:
+            lines.append(f"- **No missing fields**: {num(miss)} rows with a missing field. Missing values appear only in "
+                         "engineered features, when an account has no history yet, and the model handles them natively.")
+        dup = dq_value("Exact duplicate rows")
+        if dup is not None:
+            lines.append(f"- **Duplicates**: {num(dup)} exact duplicate rows out of {n_rows:,}; kept, too few to affect results.")
+        if seg is not None:
+            pf = seg[seg.dimension == "Payment format"]
+            ach = pf[pf.segment == "ACH"]
+            if len(ach):
+                lines.append(f"- **Laundering concentrated in one payment format**: {pct(ach.laundering.iloc[0] / pf.laundering.sum())} "
+                             "of test laundering is paid by ACH, a quirk of the simulator and a shortcut risk; the model is "
+                             "tested without payment format.")
+        if typ is not None:
+            u = typ[typ.typology.isin(["Not in a named pattern", "UNATTRIBUTED"])]
+            if len(u):
+                lines.append(f"- **Laundering outside the named patterns**: {pct(u.laundering_txns.iloc[0] / typ.laundering_txns.sum())} "
+                             "of test laundering belongs to no pattern in the patterns file; it is the hardest to detect.")
+        tail = dq_value("Days after")
+        if tail is not None:
+            lines.append(f"- **Trailing days removed**: the days after the last full day hold only the ends of laundering "
+                         f"patterns and no normal traffic ({tail}).")
+        if days_ is not None:
+            lines.append(f"- **Uneven daily volume**: from {short(days_.transactions.min())} to {short(days_.transactions.max())} "
+                         "transfers a day, so batches differ in size.")
+        cur = dq_value("Currencies converted")
+        if cur is not None:
+            lines.append(f"- **{num(cur)} currencies**: every amount is converted to USD.")
         st.markdown("\n".join(lines))
 
-    if steps is not None:
-        lines = []
-        for d, g in steps.groupby("date", sort=False):
-            items = []
-            for r in g.itertuples():
-                if r.kind == "Launch":
-                    items.append(f"{r.version} launched after full validation")
-                    continue
-                what = (f"Retrained on data from {period(r.trained_on)}" if r.kind == "Data refresh"
-                        else f"Model change – {str(r.change).split(': ', 1)[-1]}")
-                items.append(f"{what}: {r.version} promoted" if r.outcome == "Promoted" else
-                             f"{what}: {r.version} not promoted; {r.compared_with} retained")
-            lines.append(f"- **{day(d, False)}**\n" + "\n".join(f"  - {t}" for t in items))
-        with panel(st.container(), "Version history",
-                   "Each test day the live model is retrained on the latest four days and the retrain goes live, with what it "
-                   "changed recorded. One model change is then tested and promoted only if it meets fixed criteria; otherwise "
-                   "the live model is retained.",
-                   ("Documentation", "intro_versions")):
-            st.markdown("\n".join(lines + [f"- **Live**: {LIVE_VERSION}"]))
+    a, b = st.columns(2)
+    with panel(a, "Feature engineering approach", "Summary; each technique is detailed on the Data tab"):
+        st.markdown(
+            "- **Normalisation**: amounts converted to USD at the median rate implied by the ledger's own payments between "
+            "USD and each currency, then log-transformed, since amounts span several orders of magnitude.\n"
+            "- **Categorical encoding**: payment format and the two currencies are kept as categories and split natively by "
+            "the gradient-boosting model; categories are fixed on the training days and unseen ones treated as missing. No "
+            "one-hot or target encoding (the logistic-regression challenger uses one-hot).\n"
+            "- **Aggregation over time windows**: per-account counts and values over the last hour, the last 24 hours and "
+            "all history.\n"
+            "- **Recency and ratios**: time since previous activity, payments out per payment in, and the amount against the "
+            "account's average.\n"
+            "- **Relationship and network features**: first payment between two accounts, distinct and new counterparties, "
+            "and PageRank on the transfer network.\n"
+            "- **No scaling or binning for the model**: tree splits do not depend on scale; binning is used only to analyse "
+            "features (weight of evidence, PSI).\n"
+            "- **Grouping**: all 33 features kept; highly correlated pairs are listed as candidates to combine at the next "
+            "model change.\n"
+            "- **Leakage control**: every feature uses only transfers before the one being scored.")
+    with panel(b, "From sample data to production", "How the ten days simulate a production cycle"):
+        if days_ is not None:
+            cards = []
+            for role, g in days_.groupby("role", sort=False):
+                span = period(f"{g.date.min()} to {g.date.max()}") if len(g) > 1 else day(g.date.iloc[0], False)
+                cards.append(f"<div class='s'><div class='k'>{escape(role)}</div><div class='n'>{escape(span)}</div>"
+                             f"<div class='t'>{escape(SPLIT_USE.get(role, ''))}</div></div>")
+            st.markdown(f"<div class='fc-flow'>{'<div class=a>→</div>'.join(cards)}</div>", unsafe_allow_html=True)
+        st.markdown(
+            "- **Time-ordered split**: no random split; each stage follows the previous one in time, as in production.\n"
+            "- **Batches**: each day is one batch of simulated historical data. In production a batch would be a week or a "
+            "month; the same process applies.\n"
+            "- **Training window**: each retrain uses the latest four batches, a sliding window: the newest batch is added "
+            "and the oldest dropped. The model follows recent behaviour at a constant training cost. An expanding window "
+            "(old and new batches together) is the alternative; it was not chosen because features that count from the "
+            "start of the data drift as history grows.\n"
+            "- **Cadence**: after launch, the model is retrained on every batch, assessed on the next batch before it goes "
+            "live (walk-forward), and one design change is assessed per batch.\n"
+            "- **Labels**: assumed known before the next batch. In production, investigation outcomes take weeks, so the "
+            "training window would lag by that delay.")
 
     for c_, (name, text) in zip(st.columns(len(TAB_SUMMARY)), TAB_SUMMARY.items()):
-        with panel(c_, name, text, (name, f"intro_{name.lower()}", "Open →")):
+        with panel(c_, name, text, (name, f"intro_{name.lower().replace(' ', '_')}", "Open →")):
             pass
 
 
-# ---------- Overview: headline numbers and the main charts; each card opens its page ----------
-def overview() -> None:
-    fm, fr = fp_rate(m_row), fp_rate(r_row)
+# ---------- Model Details: results against the two baselines, drivers, versions and the validation status ----------
+CRITICAL_TESTS = {"Out-of-time performance", "Beats current rules", "Sampling uncertainty", "No leakage",
+                  "Daily stability", "Within capacity"}
+CONDITION = {"Calibration": "scores used for ranking only", "Typology coverage": "compensating control for unnamed patterns"}
+
+
+def status_verdict() -> tuple[str, str, str]:
+    """Passed: every test passed and no monitoring breach. Passed with conditions: only non-critical tests failed, or a
+    monitoring limit is breached, each with an action. Failed: a critical test failed."""
+    failed = list(vtests[vtests.status == "fail"].test) if vtests is not None else []
+    breaches = [c_ for c_ in CHECKS if c_["status"] == "breach"]
+    if any(t in CRITICAL_TESTS for t in failed):
+        return "breach", "Failed", "A critical validation test failed"
+    if failed or breaches:
+        return "warn", "Passed with conditions", f"{len(failed)} non-critical test{'s' if len(failed) != 1 else ''} failed, " \
+                                                  f"{len(breaches)} monitoring breach{'es' if len(breaches) != 1 else ''}, each with an action"
+    return "ok", "Passed", "Every validation test passed and every monitoring check is within limits"
+
+
+def status_html() -> str:
+    key, word, why = status_verdict()
+    rows = []
+    if vtests is not None:
+        for t in vtests.itertuples():
+            ok = t.status == "pass"
+            tail = "" if ok else f" · condition: {CONDITION.get(t.test, 'remediation required')}"
+            rows.append(("ok" if ok else "breach", f"{TEST_NAME.get(t.test, t.test)}{tail}"))
+    for c_ in CHECKS:
+        if c_["status"] != "ok":
+            rows.append((c_["status"], f"{CHECK_NAME.get(c_['check'], c_['check'])}: {STATUS_WORD[c_['status']].lower()}"))
+    items = "".join(f"<div style='font-size:0.8rem; padding:1px 0'><span style='color:{STATUS[k_]}; font-weight:700'>"
+                    f"{ICON[k_]}</span> {escape(t_)}</div>" for k_, t_ in rows)
+    return (f"<div style='border-left:4px solid {STATUS[key]}; background:{STATUS_TINT[key]}; border-radius:6px; "
+            f"padding:8px 12px; margin-bottom:8px'><div style='font-weight:700; color:{STATUS[key]}'>{escape(word)}</div>"
+            f"<div style='font-size:0.8rem; color:#52514e'>{escape(why)}</div></div>"
+            f"<div style='height:270px; overflow-y:auto'>{items}</div>")
+
+
+def model_details() -> None:
+    ind = st.session_state.get("industry_det", INDUSTRY_DEFAULT) / 100
+    pm, ph = 1 - fp_rate(m_row), 1 - fp_rate(h_row)
     kpi_row([
-        dict(label="Alerts per day", value=num(m_row.test_alerts_per_day), color="inverse",
-             delta=f"{m_row.test_alerts_per_day - r_row.test_alerts_per_day:+,.0f} vs baseline",
-             help=f"Average over the test days. Baseline rules: {num(r_row.test_alerts_per_day)}."),
-        dict(label="Detection rate", value=pct(m_row.recall), delta=f"{(m_row.recall - r_row.recall) * 100:+.0f} pts vs baseline",
-             help=f"Share of laundering transfers that were alerted. Baseline rules: {pct(r_row.recall)}."),
-        dict(label="False positive rate", value=pct(fm), color="inverse",
-             delta=f"{(fm - fr) * 100:+.0f} pts vs baseline" if not (pd.isna(fm) or pd.isna(fr)) else None,
-             help=f"Share of alerts that are not laundering. Baseline rules: {pct(fr)}."),
-        dict(label="PR-AUC", value=f"{kpis.model_pr_auc:.2f}", delta=f"{kpis.model_pr_auc / kpis.rules_pr_auc:.0f}× baseline",
-             help=f"Area under the precision-recall curve: ranking quality across all alert budgets (1 = perfect). "
-                  f"Baseline rules {kpis.rules_pr_auc:.3f}; random ranking {kpis.baseline_pr_auc:.4f}."),
+        dict(label="Detection rate", value=pct(m_row.recall), delta=f"{(m_row.recall - h_row.recall) * 100:+.0f} pts vs historical",
+             help=f"Share of laundering transfers alerted at {budget:,} alerts a day. Historical baseline: {pct(h_row.recall)}."),
+        dict(label="Alert precision", value=pct(pm), delta=f"{(pm - ph) * 100:+.0f} pts vs historical",
+             help=f"Share of alerts that are laundering. Historical baseline: {pct(ph)}."),
+        dict(label="PR-AUC", value=f"{kpis.model_pr_auc:.3f}",
+             delta=f"{kpis.model_pr_auc - kpis_launch.model_pr_auc:+.3f} vs historical",
+             help=f"Ranking quality across all alert budgets (1 = perfect). Historical baseline {kpis_launch.model_pr_auc:.3f}; "
+                  f"random ranking {kpis.baseline_pr_auc:.4f}."),
+        dict(label="Against industry baseline", value=f"{(m_row.recall - ind) * 100:+.0f} pts",
+             delta=f"detection vs {ind:.0%}", color="off",
+             help="Detection rate against the simulated industry baseline set below."),
     ])
+    with panel(st.container(), "Baselines", "What the model is compared with"):
+        c1, c2 = st.columns([4, 1])
+        c1.markdown(
+            "- **Simulated industry baseline**: the detection rate a typical rules-based monitoring system achieves at the "
+            "same alert volume. Published figures vary by institution, so it is an input; the default is 30%.\n"
+            "- **Simulated historical baseline**: the best model trained before the current period, v1.0 at launch, scored on "
+            "the same days at the same budget without any retraining. It shows what monitoring would have achieved without "
+            "the updates since launch.\n"
+            "- A rules benchmark (six scenarios) is documented on the Documentation tab.")
+        c2.number_input("Industry detection rate (%)", min_value=1, max_value=100, step=1, key="industry_det")
     a, b = st.columns([1.3, 1])
-    with panel(a, "Detection rate by budget", f"{'Live record' if LIVE_REC else 'Test days'} · dashed line = selected budget",
-               ("Insights", "performance")):
+    with panel(a, "Detection rate by budget", f"{'Live record' if LIVE_REC else 'Test days'} · dashed line = selected budget · "
+               "dotted line = industry baseline", ("Model Tuning", "performance")):
         show(budget_chart("recall", budget, 320), "ov_recall")
-    with panel(b, "Alert outcomes", "Test days combined · blue = correct outcome", ("Alerts", "alerts")):
+    with panel(b, "Alert outcomes", "Test days combined · blue = correct outcome · historical baseline below each count",
+               ("Alerts", "alerts")):
         outcomes_grid()
     a, b, c3 = st.columns(3)
     with panel(a, "Key risk drivers", f"{'Current model ' if LIVE_REC else ''}{CURRENT} · feature importance over 20,000 transfers",
@@ -905,12 +1020,8 @@ def overview() -> None:
             pending()
         else:
             show(progression_chart("pr_auc", 360, labels=False), "ov_versions")
-    with panel(c3, "Status", "Failed validation tests and monitoring exceptions", ("Documentation", "status")):
-        flagged = status_items()
-        if not flagged:
-            st.success("All validation tests passed and all monitoring checks are within limits.")
-        else:
-            st.markdown(findings_html(flagged), unsafe_allow_html=True)
+    with panel(c3, "Status", "Validation tests and monitoring exceptions", ("Documentation", "status")):
+        st.markdown(status_html(), unsafe_allow_html=True)
 
 
 # ---------- Data: the dataset, how features are engineered, distributions and drift, data quality ----------
@@ -1108,21 +1219,6 @@ def psi_heatmap(height: int) -> go.Figure:
     return style(fig, height, legend=False)
 
 
-def bins_chart(feature_label: str, date: str, version: str, height: int) -> go.Figure:
-    b = fbins[(fbins.label == feature_label) & (fbins.date == date) & (fbins.version == version)].sort_values("bin")
-    rng_txt = [f"{lo:,.3g} to {hi:,.3g}" for lo, hi in zip(b.lo, b.hi)]
-    fig = go.Figure()
-    fig.add_bar(x=b.bin, y=b.ref_share, name="Reference (live model's training days)", marker_color=RULES,
-                customdata=rng_txt, hovertemplate="Decile %{x} (%{customdata}): %{y:.1%}<extra></extra>")
-    fig.add_bar(x=b.bin, y=b.cur_share, name=f"{day(date)} · {version}", marker_color=MODEL,
-                customdata=np.stack([rng_txt, b.contribution], axis=-1),
-                hovertemplate="Decile %{x} (%{customdata[0]}): %{y:.1%} · PSI contribution %{customdata[1]:.3f}<extra></extra>")
-    fig.update_layout(barmode="group")
-    fig.update_xaxes(title="Reference decile (feature value range in the hover)", dtick=1)
-    fig.update_yaxes(title="Share of transfers", tickformat=".0%")
-    return style(fig, height, hover="x unified")
-
-
 def score_chart(date: str, height: int) -> go.Figure:
     b = sbins[sbins.date == date].sort_values("lo")
     mid = (b.lo + b.hi) / 2
@@ -1144,131 +1240,243 @@ def score_chart(date: str, height: int) -> go.Figure:
     return style(fig, height, hover="x unified")
 
 
+FE_TECHNIQUES = [
+    ["Currency normalisation", "Amounts and 24-hour values", "Converted to USD at the median rate implied by the ledger's own "
+     "payments between USD and each currency", "One scale across all currencies"],
+    ["Log transform", "Amount and 24-hour values (3)", "log10(1 + amount in USD)", "Amounts span several orders of magnitude"],
+    ["Categorical encoding", "Payment format, payment and receiving currency (3)", "Native categorical splits in gradient "
+     "boosting; categories fixed on the training days, unseen ones treated as missing; one-hot for the logistic-regression "
+     "challenger", "No expansion into many columns and no target leakage"],
+    ["Flags from the transfer", "Currency conversion, same bank, self-transfer, hour (4)", "Direct comparisons of the "
+     "transfer's own fields", "Signals available at payment time"],
+    ["Time-window aggregation", "Counts and values per account (12)", "Payments in and out over the last hour, the last 24 "
+     "hours and all history, from earlier transfers only", "Bursts and build-up of activity"],
+    ["Recency", "Time since previous activity (3)", "Seconds since the account's previous payment or receipt",
+     "Dormancy and rapid pass-through"],
+    ["Ratios", "Pass-through and unusual amounts (3)", "Payments out per payment in; amount against the account's average "
+     "payment", "Accounts used only to move money on"],
+    ["Relationship features", "Counterparties (5)", "First payment between two accounts; distinct and new payees and "
+     "payers", "New counterparties, fan-in and fan-out"],
+    ["Network features", "PageRank of sender and receiver (2)", "PageRank on the transfer network built from history before "
+     "the period judged", "Central accounts in laundering networks"],
+    ["Missing values", "History-based features", "Left missing when an account has no history; handled natively by the "
+     "model", "Missing history is itself informative"],
+    ["Scaling and binning", "None for the model", "Tree splits do not depend on scale; deciles are used only for weight of "
+     "evidence and PSI", "Keeps full resolution"],
+    ["Grouping and selection", "All 33 features", "All kept; correlation reviewed, pairs at 0.8 or more listed as "
+     "candidates to combine", "Trees tolerate correlated inputs; combination deferred to a model change"],
+    ["Leakage control", "All features", "Only transfers before the one scored; network from earlier history; validation "
+     "and test never used for fitting", "Honest out-of-time results"],
+]
+DQ_ACTION = [  # check prefix, action taken
+    ("Rows loaded", "Information"), ("Rows with a missing field", "None needed"),
+    ("Exact duplicate rows", "Kept: too few to affect results"), ("Non-positive amounts", "None needed"),
+    ("Pattern-file transactions matched", "None needed: every pattern transfer found in the ledger"),
+    ("Days after", "Removed from all modelling and evaluation"), ("Laundering rate", "Information"),
+    ("Test receivers not seen", "Handled: network features are missing for them and the model treats that natively"),
+    ("Currencies converted", "Converted at rates taken from the ledger"),
+]
+BATCH_NOTE = "One batch is one day of transfers, the unit the model is retrained on (in production, a week or a month)."
+
+
+def dq_action(check: str) -> str:
+    return next((a_ for p_, a_ in DQ_ACTION if str(check).startswith(p_)), "")
+
+
+def role_spans() -> list[tuple[str, int, int]]:
+    """Role of each batch as index ranges on a per-day category axis."""
+    if days_ is None:
+        return []
+    d = days_.sort_values("date").reset_index(drop=True)
+    out = []
+    for role, g in d.groupby("role", sort=False):
+        out.append((role, int(g.index.min()), int(g.index.max())))
+    return out
+
+
+def shade_roles(fig: go.Figure) -> None:
+    for k_, (role, a_, b_) in enumerate(role_spans()):
+        if k_ % 2:
+            fig.add_vrect(x0=a_ - 0.5, x1=b_ + 0.5, fillcolor="rgba(0,0,0,0.04)", line_width=0, layer="below")
+        fig.add_annotation(x=(a_ + b_) / 2, y=1.0, yref="paper", yanchor="bottom", showarrow=False, text=role,
+                           font=dict(size=11, color=INK_2))
+
+
+def batch_fan_chart(feature: str, logy: bool, height: int) -> go.Figure:
+    b = fbatch[fbatch.feature == feature].sort_values("date")
+    x = list(range(len(b)))
+    fig = go.Figure()
+    fig.add_scatter(x=x, y=b.p95, line=dict(width=0), showlegend=False, hoverinfo="skip")
+    fig.add_scatter(x=x, y=b.p05, fill="tonexty", fillcolor="rgba(42,120,214,0.14)", line=dict(width=0),
+                    name="5th to 95th percentile", hoverinfo="skip")
+    fig.add_scatter(x=x, y=b.p75, line=dict(width=0), showlegend=False, hoverinfo="skip")
+    fig.add_scatter(x=x, y=b.p25, fill="tonexty", fillcolor="rgba(42,120,214,0.34)", line=dict(width=0),
+                    name="25th to 75th percentile", hoverinfo="skip")
+    fig.add_scatter(x=x, y=b.p50, mode="lines+markers", line=dict(color=MODEL, width=2), name="Median",
+                    customdata=np.stack([b.p05, b.p25, b.p75, b.p95, b.missing.fillna(0)], axis=-1),
+                    hovertemplate="median %{y:,.3g}<br>5th %{customdata[0]:,.3g} · 25th %{customdata[1]:,.3g} · 75th "
+                                  "%{customdata[2]:,.3g} · 95th %{customdata[3]:,.3g}<br>missing %{customdata[4]:.1%}<extra></extra>")
+    shade_roles(fig)
+    fig.update_xaxes(tickvals=x, ticktext=[day(d_, False) for d_ in b.date])
+    if logy:
+        fig.update_yaxes(type="log")
+    fig.update_layout(margin=dict(t=40))
+    return style(fig, height)
+
+
+def batch_cat_chart(feature: str, height: int) -> go.Figure:
+    b = fbatch[fbatch.feature == feature]
+    dates = sorted(b.date.unique())
+    fig = go.Figure()
+    palette = [MODEL, "#eb6834", "#1baf7a", "#6250d6", "#c3c2b7", "#e09b00", "#5b9be6", "#a3a29c"]
+    for k_, (cat, g) in enumerate(b.groupby("category", sort=False)):
+        g = g.set_index("date").reindex(dates)
+        fig.add_bar(x=[day(d_, False) for d_ in dates], y=g.share.fillna(0), name=str(cat),
+                    marker_color=palette[k_ % len(palette)], hovertemplate=f"{cat}: %{{y:.1%}}<extra></extra>")
+    fig.update_layout(barmode="stack")
+    fig.update_yaxes(tickformat=".0%", range=[0, 1])
+    return style(fig, height)
+
+
+def batch_psi_heatmap(height: int) -> go.Figure:
+    fd = fbpsi.assign(label=fbpsi.feature.map(FEATURE_NAMES).fillna(fbpsi.label))
+    dates = sorted(fd.date.unique())
+    order = fd.groupby("label").psi.max().sort_values(ascending=False).index.tolist()
+    piv = fd.pivot_table(index="label", columns="date", values="psi").reindex(index=order, columns=dates)
+    lo, hi = LIMITS["psi"]
+    band = piv.map(lambda v: np.nan if pd.isna(v) else (0 if v < lo else 1 if v < hi else 2))
+    fig = go.Figure(go.Heatmap(z=band.to_numpy(), x=[day(d_, False) for d_ in dates], y=order,
+                               text=piv.map(lambda v: "" if pd.isna(v) else f"{v:.2f}").to_numpy(), texttemplate="%{text}",
+                               textfont=dict(size=10, color="#0b0b0b"), zmin=0, zmax=2, showscale=False, xgap=2, ygap=2,
+                               colorscale=[[0, "#e6f4e6"], [0.33, "#e6f4e6"], [0.34, "#fbe8bd"], [0.66, "#fbe8bd"],
+                                           [0.67, "#f5c9c9"], [1, "#f5c9c9"]],
+                               hovertemplate="%{y} · %{x} against the previous batch<br>PSI %{text}<extra></extra>"))
+    fig.update_yaxes(autorange="reversed", showgrid=False, tickfont=dict(size=10))
+    fig.update_xaxes(side="top", showgrid=False)
+    return style(fig, height, legend=False)
+
+
+def batch_bins_chart(feature: str, date: str, height: int) -> go.Figure:
+    b = fbbins[(fbbins.feature == feature) & (fbbins.date == date)].sort_values("bin")
+    rng_txt = [f"{lo:,.3g} to {hi:,.3g}" for lo, hi in zip(b.lo, b.hi)]
+    prev = b.previous.iloc[0] if len(b) else ""
+    fig = go.Figure()
+    fig.add_bar(x=b.bin, y=b.ref_share, name=f"Previous batch ({day(prev, False)})" if prev else "Previous batch",
+                marker_color=RULES, customdata=rng_txt, hovertemplate="Decile %{x} (%{customdata}): %{y:.1%}<extra></extra>")
+    fig.add_bar(x=b.bin, y=b.cur_share, name=f"Batch {day(date, False)}", marker_color=MODEL,
+                customdata=np.stack([rng_txt, b.contribution], axis=-1),
+                hovertemplate="Decile %{x} (%{customdata[0]}): %{y:.1%} · PSI contribution %{customdata[1]:.3f}<extra></extra>")
+    fig.update_layout(barmode="group")
+    fig.update_xaxes(title="Decile of the previous batch (value range in the hover)", dtick=1)
+    fig.update_yaxes(title="Share of transfers", tickformat=".0%")
+    return style(fig, height, hover="x unified")
+
+
 def data_tab() -> None:
     n_pass = int((dq.status == "pass").sum())
     n_checked = int((dq.status != "info").sum())
     kpi_row([
         dict(label="Transfers", value=short(days_.transactions.sum()) if days_ is not None else "—",
              delta=period(f"{days_.date.min()} to {days_.date.max()}") if days_ is not None else None, color="off",
-             help="IBM AML HI-Small, synthetic. Every transfer from 1 to 10 Sep 2022."),
+             help="IBM AML HI-Small, synthetic. Every transfer from the first to the last full day."),
         dict(label="Laundering rate", value=pct(days_.laundering.sum() / days_.transactions.sum()) if days_ is not None else "—",
              delta=f"{int(days_.laundering.sum()):,} laundering transfers" if days_ is not None else None, color="off",
-             help="Share of all transfers labelled as laundering by the simulator."),
+             help="Share of all transfers labelled as laundering."),
         dict(label="Features", value=str(len(sg)), delta="engineered from the ledger", color="off",
-             help="Engineered per transfer from the ledger, each from earlier data only."),
-        dict(label="Data checks", value=f"{n_pass} of {n_checked} pass", delta=f"{n_checked - n_pass} warnings", color="off",
-             help="Checks run on the ledger before modelling."),
+             help="Each built from transfers before the one scored; see Feature engineering."),
+        dict(label="Data quality checks", value=f"{n_pass} of {n_checked} passed", delta=f"{n_checked - n_pass} warnings, action taken",
+             color="off", help="Checks on the ledger before modelling: missing fields, duplicates, non-positive amounts, pattern "
+                               "matching, trailing days, currency conversion. Each check and the action taken are listed at the "
+                               "bottom of this tab."),
     ])
-    section("Distributions and drift", "How the inputs and the scores shift from the days the live model learned from. PSI "
-                                       "below 0.1 is stable, 0.1 to 0.25 is watch, above 0.25 is a breach.")
-    a, b = st.columns([1.3, 1])
-    with panel(a, "Feature drift by day", "PSI of every numeric feature against the training days of the model live that "
-                                          "day, and of the current model on the last day · green = stable, amber = watch, "
-                                          "red = breach"):
-        show(psi_heatmap(60 + 21 * fdrift.label.nunique()), "dt_psi")
-    with b:
-        with panel(st.container(), "Largest drift: retrained against unchanged",
-                   "Largest feature PSI each test day · live model retrained daily against v1.0 unchanged"):
-            if vdays is None:
-                pending()
-            else:
-                show(drift_chart(300), "dt_drift")
-        with panel(st.container(), "Drift by construction",
-                   "Features that depend on how much history exists grow as history accumulates, so they drift even when "
-                   "behaviour does not; pure 1-hour and 24-hour counts do not"):
-            hd = fdrift_live[fdrift_live.feature.isin(HISTORY_DEPENDENT)]
-            pw = fdrift_live[fdrift_live.feature.isin(PURE_WINDOW)]
-            if len(hd) and len(pw):
-                h_, w_ = hd.loc[hd.psi.idxmax()], pw.loc[pw.psi.idxmax()]
-                st.markdown(f"- **History-dependent** (running counts, first payments between accounts): largest PSI "
-                            f"**{h_.psi:.2f}**, {h_.label}, {day(h_.date)}\n"
-                            f"- **Pure time windows** (1-hour and 24-hour counts and values): largest PSI **{w_.psi:.2f}**, "
-                            f"{w_.label}, {day(w_.date)}")
-            else:
-                pending()
-    a, b = st.columns(2)
-    with panel(a, "Feature distribution", "Pick a feature and a day · grey = reference (the live model's training days), "
-                                          "blue = the day · PSI is the sum of the bin contributions"):
-        if fbins is None:
-            pending()
-        else:
-            labels = fbins.groupby("label").contribution.sum().sort_values(ascending=False).index.tolist()
-            c1, c2 = st.columns(2)
-            feat = c1.selectbox("Feature", labels, key="dt_feat", label_visibility="collapsed")
-            role = fbins.role if "role" in fbins.columns else pd.Series("live", index=fbins.index)
-            combos = (fbins.assign(role=role, o=(role == "current").astype(int))[["date", "version", "role", "o"]]
-                      .drop_duplicates().sort_values(["o", "date"]))
-            opts = [(r_.date, r_.version, r_.role) for r_ in combos.itertuples()]
-            dsel, vsel, rsel = c2.selectbox("Day and model", opts, index=len([o for o in opts if o[2] == "live"]) - 1,
-                                            key="dt_day", format_func=lambda o: drift_column(*o), label_visibility="collapsed")
-            b_ = fbins[(fbins.label == feat) & (fbins.date == dsel) & (fbins.version == vsel)]
-            st.caption(f"PSI {b_.contribution.sum():.2f} · {drift_column(dsel, vsel, rsel)}" if len(b_) else "")
-            show(bins_chart(feat, dsel, vsel, 300), "dt_bins")
-    with panel(b, "Score distribution", "Pick a day · grey = reference (the days its cut-off was set on), blue = the day · "
-                                        "dashed = the cut-off for the default budget"):
-        if sbins is None:
-            pending()
-        else:
-            dts = sorted(sbins.date.unique())
-            dsel = st.selectbox("Day", dts, index=len(dts) - 1, key="dt_sday", format_func=day, label_visibility="collapsed")
-            show(score_chart(dsel, 330), "dt_scores")
 
-    section("Feature engineering", "The engineered inputs, assessed on the training days: standalone predictive power, "
-                                   "risk by value range, and redundancy. Every feature uses only transfers before it.")
-    if fiv is None:
+    section("Distributions by batch", BATCH_NOTE + " Each feature's distribution is drawn per batch; the selected batch is "
+                                                   "then compared with the batch before it.")
+    if fbatch is None or fbpsi is None:
         pending()
     else:
-        a, b = st.columns([1.15, 1])
-        with panel(a, "Information value by feature", "Training days · standalone predictive power · dotted lines = weak, "
-                                                      "medium and strong · label = value · rank in the current model"):
-            show(iv_chart(60 + 20 * len(fiv)), "dt_iv")
+        order = fbpsi.groupby("feature").psi.max().sort_values(ascending=False).index.tolist()
+        c1, c2 = st.columns([3, 1])
+        feat = c1.selectbox("Feature", order, key="dt_bfeat", label_visibility="collapsed",
+                            format_func=lambda f: f"{FEATURE_NAMES.get(f, f)} · largest batch drift "
+                                                  f"{fbpsi[fbpsi.feature == f].psi.max():.2f}")
+        is_cat = "category" in fbatch.columns and fbatch[fbatch.feature == feat].category.notna().any()
+        logy = c2.toggle("Log scale", key="dt_blog", disabled=is_cat)
+        a, b = st.columns([1.3, 1])
+        with panel(a, "Distribution by batch", "Share of each category per batch" if is_cat else
+                   "5th to 95th percentile (light), 25th to 75th (dark), median (line) · labels = role of each batch"):
+            show(batch_cat_chart(feat, 320) if is_cat else batch_fan_chart(feat, logy, 320), "dt_fan")
+        with panel(b, "Batch against the previous batch", "Share of the batch in each decile of the previous batch (10% each "
+                   "when nothing changes) · PSI is the sum of the bin contributions"):
+            if fbbins is None or not (fbbins.feature == feat).any():
+                st.caption("Category shares are compared directly; see the chart on the left." if is_cat else "No data.")
+            else:
+                dts = sorted(fbbins[fbbins.feature == feat].date.unique())
+                dsel = st.selectbox("Batch", dts, index=len(dts) - 1, key="dt_bday", format_func=day, label_visibility="collapsed")
+                v_ = fbpsi[(fbpsi.feature == feat) & (fbpsi.date == dsel)].psi
+                st.caption(f"PSI {v_.iloc[0]:.2f} against the previous batch" if len(v_) and pd.notna(v_.iloc[0]) else "")
+                show(batch_bins_chart(feat, dsel, 270), "dt_bbins")
+
+    section("Drift between batches", "PSI of each feature in each batch against the previous batch: below 0.1 stable, 0.1 to "
+                                     "0.25 watch, above 0.25 a breach. Drift of the live model against its own training days "
+                                     "is monitored on the Documentation tab.")
+    if fbpsi is None:
+        pending()
+    else:
+        a, b = st.columns([1.3, 1])
+        with panel(a, "Batch drift", "Each batch against the previous one · green = stable, amber = watch, red = breach"):
+            show(batch_psi_heatmap(60 + 20 * fbpsi.feature.nunique()), "dt_bpsi")
         with b:
-            with panel(st.container(), "Weight of evidence by bin",
-                       "Training days · ln(share of laundering ÷ share of legitimate) per bin · above 0 = riskier than average"):
-                order = fiv.sort_values("iv", ascending=False)
-                feat = st.selectbox("Feature", list(order.feature), key="dt_woe", label_visibility="collapsed",
-                                    format_func=lambda f: f"{FEATURE_NAMES.get(f, f)} · IV {order.set_index('feature').iv[f]:.2f}")
-                show(woe_chart(feat, 300), "dt_woe_chart")
-            with panel(st.container(), "Interpretation", "Standalone strength against contribution in the model"):
-                strong = fiv[fiv.iv >= IV_BANDS[2][0]]
-                weak = fiv.merge(sg[["feature", "rank"]], on="feature")
-                weak = weak[(weak.iv < IV_BANDS[1][0]) & (weak["rank"] <= 10)]
-                st.markdown(
-                    f"- **{len(strong)} features are strong on their own** (information value above {IV_BANDS[2][0]}): "
-                    + ", ".join(FEATURE_NAMES.get(f, f) for f in strong.sort_values("iv", ascending=False).feature) + ".\n"
-                    + (f"- **{len(weak)} features rank in the model's top ten but are weak on their own**: "
-                       + ", ".join(FEATURE_NAMES.get(f, f) for f in weak.feature)
-                       + ". Their value comes from combinations with other features, which a tree model captures."
-                       if len(weak) else "- Every top-ten feature in the model is also at least medium on its own."))
+            with panel(st.container(), "Drift by construction",
+                       "Features that depend on how much history exists grow every batch, so they drift even when behaviour "
+                       "does not; pure 1-hour and 24-hour counts do not"):
+                hd = fbpsi[fbpsi.feature.isin(HISTORY_DEPENDENT)].dropna(subset=["psi"])
+                pw = fbpsi[fbpsi.feature.isin(PURE_WINDOW)].dropna(subset=["psi"])
+                if len(hd) and len(pw):
+                    st.markdown(f"- **History-dependent** (running counts, first payments between accounts): median batch "
+                                f"PSI **{hd.psi.median():.2f}**, largest {hd.psi.max():.2f}\n"
+                                f"- **Pure time windows** (1-hour and 24-hour counts and values): median batch PSI "
+                                f"**{pw.psi.median():.2f}**, largest {pw.psi.max():.2f}\n"
+                                "- The first batch after the history day shows the largest jumps, because every account's "
+                                "history starts there.")
+            with panel(st.container(), "Largest batch drifts", "The five largest, excluding the first batch after the history day"):
+                first = sorted(fbpsi.date.unique())[0]
+                top = fbpsi[fbpsi.date != first].dropna(subset=["psi"]).sort_values("psi", ascending=False).head(5)
+                rows = [[FEATURE_NAMES.get(r.feature, r.label), day(r.date, False), f"{r.psi:.2f}"] for r in top.itertuples()]
+                st.markdown(table_html(["Feature", "Batch", "PSI"], rows, widths=[60, 22, 18]), unsafe_allow_html=True)
+
+    section("Feature engineering", "How each of the 33 inputs is built from the ledger. Every feature uses only transfers "
+                                   "before the one being scored.")
+    with panel(st.container(), "Techniques", "Each technique, the features it produces, the method and the reason"):
+        st.markdown(table_html(["Technique", "Applied to", "Method", "Rationale"], FE_TECHNIQUES, widths=[15, 22, 39, 24]),
+                    unsafe_allow_html=True)
     if fcorr is not None:
         a, b = st.columns([1.6, 1])
-        n_num = fcorr.f1.nunique()
-        with panel(a, "Feature correlation", "Spearman correlation on 200,000 training transfers · numeric features"):
-            show(corr_chart(120 + 18 * n_num), "dt_corr")
-        with panel(b, "Redundant pairs", "Pairs with correlation of 0.8 or more · candidates to combine or drop at the next "
-                                         "model change"):
+        with panel(a, "Feature correlation", "Spearman correlation on 200,000 training transfers · numeric features · "
+                                             "informs which features could be combined"):
+            show(corr_chart(120 + 18 * fcorr.f1.nunique()), "dt_corr")
+        with panel(b, "Redundant pairs", "Correlation of 0.8 or more · candidates to combine at the next model change"):
             pairs = fcorr[(fcorr.f1 < fcorr.f2) & (fcorr.rho.abs() >= 0.8)].sort_values("rho", key=abs, ascending=False)
             if len(pairs):
                 rows = [[FEATURE_NAMES.get(r.f1, r.l1), FEATURE_NAMES.get(r.f2, r.l2), f"{r.rho:+.2f}"] for r in pairs.itertuples()]
                 st.markdown(table_html(["Feature", "Feature", "Spearman"], rows, widths=[42, 42, 16]), unsafe_allow_html=True)
             else:
                 st.caption("No pair at 0.8 or more.")
-    with panel(st.container(), "Feature catalogue", f"Every feature of the current model ({CURRENT}): transformation, "
-                                                    "definition, window, source fields, information value and rank"):
-        ivm = dict(zip(fiv.feature, fiv.iv)) if fiv is not None else {}
+    with panel(st.container(), "Feature catalogue", f"Every feature of the current model ({CURRENT}): group, technique, "
+                                                    "definition, window, source fields and rank"):
         cat = sg.sort_values("rank")
         rows = [[FEATURE_NAMES.get(r.feature, r.label), r.group.replace("Graph", "Network"),
-                 FE_MAP.get(r.feature, ("", []))[0], *FEATURE_DOC.get(r.feature, ("", "", "")),
-                 f"{ivm[r.feature]:.2f}" if r.feature in ivm else "—", f"#{r.rank}"] for r in cat.itertuples()]
-        st.markdown(table_html(["Feature", "Group", "Transformation", "Definition", "Window", "Source fields", "IV", "Rank"],
-                               rows, widths=[13, 8, 13, 26, 12, 14, 6, 8]), unsafe_allow_html=True)
+                 FE_MAP.get(r.feature, ("", []))[0], *FEATURE_DOC.get(r.feature, ("", "", "")), f"#{r.rank}"]
+                for r in cat.itertuples()]
+        st.markdown(table_html(["Feature", "Group", "Technique", "Definition", "Window", "Source fields", "Rank"], rows,
+                               widths=[14, 8, 14, 28, 13, 15, 8]), unsafe_allow_html=True)
 
-    section("Dataset", "What comes in: volume and laundering by day, and the mix on the test days.")
+    section("Dataset", "Volume and laundering by batch, and the mix on the test days.")
     cols = st.columns(4)
     if days_ is not None:
-        with panel(cols[0], "Transfers by day", "Colour = role in the split"):
+        with panel(cols[0], "Transfers by batch", "Colour = role in the split"):
             show(style(volume_chart(190), 190, legend=False), "dt_volume")
-        with panel(cols[1], "Laundering rate by day", "Share of each day's transfers"):
+        with panel(cols[1], "Laundering rate by batch", "Share of each batch's transfers"):
             show(style(rate_chart(190), 190, legend=False), "dt_rate")
     with panel(cols[2], "Payment format mix", "Test days · grey = transfers, blue = laundering"):
         if seg is None:
@@ -1281,15 +1489,16 @@ def data_tab() -> None:
         else:
             show(pattern_chart(190), "dt_patterns")
 
-    section("Data quality", "Checks run on the ledger before modelling.")
-    with panel(st.container(), "Data checks", f"{n_pass} of {n_checked} pass · information rows describe the data"):
+    section("Data quality", "Checks run on the ledger before modelling, and the action taken on each.")
+    with panel(st.container(), "Data quality checks", f"{n_pass} of {n_checked} passed · information rows describe the data"):
         word = {"pass": ("ok", "Pass"), "warn": ("warn", "Warning"), "info": ("info", "Information")}
         rows = [[str(r.check), num(r.value) if isinstance(r.value, (int, float, np.integer, np.floating)) else str(r.value),
-                 word.get(r.status, ("info", str(r.status)))] for r in dq.itertuples()]
-        st.markdown(table_html(["Check", "Result", "Status"], rows, status=2, widths=[60, 28, 12]), unsafe_allow_html=True)
+                 word.get(r.status, ("info", str(r.status))), dq_action(r.check)] for r in dq.itertuples()]
+        st.markdown(table_html(["Check", "Result", "Status", "Action"], rows, status=2, widths=[42, 20, 11, 27]),
+                    unsafe_allow_html=True)
 
 
-# ---------- Insights: what the evidence shows and the decision taken on each finding ----------
+# ---------- Shared evidence: importance across versions, drift, coverage, control findings ----------
 def lineage_importance() -> dict | None:
     """Feature importance of each promoted version (mean absolute SHAP on the day it was assessed; v1.0 on the first test day)."""
     if steps is None or "importance" not in steps.columns:
@@ -1374,206 +1583,166 @@ def findings() -> list[list]:
                      response_text(it["key"], it.get("facts", {})), status])
     return sorted(rows, key=lambda r: r[0][0] != "breach")
 
-
-# Analytical insights: what the analysis shows and the recommendation it supports, each following an established
-# method. The recommendation rules are written once, like a tuning policy:
-MAX_REVIEWS_PER_CASE = 5   # capacity: an extra block of alerts is worth staffing if it needs at most 5 reviews per case
-PRIORITY_PRECISION = 0.90  # prioritisation: a band of alerts this precise is worked first
-GUIDE_LIFT, GUIDE_SHARE = 3, 0.05  # investigator guidance: red flags 3x+ the base rate, present in 5%+ of laundering
-CANDIDATE_RATIO, CANDIDATE_ALERTED = 10, 0.5  # model change candidate: a signal 10x+ the base rate, under half alerted
-
-
-def capacity_steps() -> pd.DataFrame:
-    """For each step up in budget: extra alerts and extra detections over the test days."""
-    m = op[op.method == "model"].sort_values("budget_per_day").reset_index(drop=True)
-    out = []
-    for i_ in range(1, len(m)):
-        a_, b_ = m.iloc[i_ - 1], m.iloc[i_]
-        da, dc = b_.test_alerts - a_.test_alerts, b_.caught - a_.caught
-        out.append(dict(frm=int(a_.budget_per_day), to=int(b_.budget_per_day), extra_alerts=da, extra_caught=dc,
-                        share=dc / da if da else 0.0, reviews=da / dc if dc else np.inf,
-                        det_from=a_.recall, det_to=b_.recall))
-    return pd.DataFrame(out)
+# ---------- Model Tuning: threshold selection, score distribution, parameters ----------
+def chosen_threshold() -> float | None:
+    if sweep is not None and sweep.chosen.any():
+        return float(sweep[sweep.chosen].threshold.iloc[0])
+    r = op_launch[(op_launch.method == "model") & (op_launch.budget_per_day == DEFAULT_BUDGET)]
+    return float(r.threshold.iloc[0]) if len(r) and "threshold" in r.columns else None
 
 
-def recommended_budget() -> tuple[int, pd.DataFrame]:
-    cs = capacity_steps()
-    rec = DEFAULT_BUDGET
-    for r in cs[cs.frm >= DEFAULT_BUDGET].itertuples():
-        if r.reviews > MAX_REVIEWS_PER_CASE:
-            break
-        rec = r.to
-    return rec, cs
+def roc_chart(height: int) -> go.Figure:
+    thr = chosen_threshold()
+    fig = go.Figure()
+    for split, name, color in (("valid", "Validation days", RULES), ("test", "Test days", MODEL)):
+        r = roc[roc.split == split].sort_values("fpr")
+        r = r[r.fpr > 0]
+        fig.add_scatter(x=r.fpr, y=r.tpr, mode="lines", name=name, line=dict(color=color, width=2.5),
+                        customdata=r.threshold, hovertemplate=f"{name}: false-positive rate %{{x:.2e}} · detection %{{y:.1%}}"
+                                                              "<br>threshold %{customdata:.4f}<extra></extra>")
+        if thr is not None and len(r):
+            k_ = (r.threshold - thr).abs().idxmin()
+            fig.add_scatter(x=[r.fpr[k_]], y=[r.tpr[k_]], mode="markers", showlegend=False, hoverinfo="skip",
+                            marker=dict(size=12, color=color, line=dict(color="white", width=2)))
+    fig.update_xaxes(type="log", title="False-positive rate (log scale)", range=[-6, 0])
+    fig.update_yaxes(title="Detection rate (true-positive rate)", range=[0, 1.02], tickformat=".0%")
+    return style(fig, height, hover="closest")
 
 
-def analytical_insights() -> list[list]:
-    """Area, insight, recommendation, basis, evidence. Every figure is computed; the recommendation follows the rules
-    above."""
-    out = []
-    n_days = int(kpis.test_days)
-    rec, cs = recommended_budget()
-    up = cs[cs.frm >= DEFAULT_BUDGET]
-    if len(up):
-        s1 = up.iloc[0]
-        stop = up[up.frm >= rec].iloc[0] if (up.frm >= rec).any() else None
-        insight = (f"Below the line: raising capacity from {s1.frm} to {s1.to} alerts a day adds {s1.extra_caught / n_days:.0f} "
-                   f"detections a day ({pct(s1.det_from)} to {pct(s1.det_to)} of laundering); the extra alerts are "
-                   f"{pct(s1.share)} productive, {s1.reviews:.1f} reviews per extra case")
-        insight += (f"; from {stop.frm} to {stop.to} it takes {stop.reviews:.1f}." if stop is not None else ".")
-        r_row = op[(op.method == "model") & (op.budget_per_day == rec)].iloc[0]
-        decision = (f"Consider {rec} alerts a day if capacity allows: detection {pct(at_budget('model', DEFAULT_BUDGET).recall)} "
-                    f"to {pct(r_row.recall)}. Beyond {rec}, each extra case needs more than {MAX_REVIEWS_PER_CASE} reviews."
-                    if rec > DEFAULT_BUDGET else
-                    f"Hold at {DEFAULT_BUDGET} alerts a day: the next block needs {s1.reviews:.1f} reviews per extra case, "
-                    f"above the limit of {MAX_REVIEWS_PER_CASE}.")
-        out.append(["Capacity", insight, decision, "Above/below-the-line tuning",
-                    "Value of extra capacity"])
-    m = op[op.method == "model"].set_index("budget_per_day")
-    edges = [b_ for b_ in range(0, DEFAULT_BUDGET + 1, 100) if b_ == 0 or b_ in m.index]
-    if len(edges) >= 3:
-        bands = []
-        for a_, b_ in zip(edges[:-1], edges[1:]):
-            ca = m.loc[a_].caught if a_ else 0
-            aa = m.loc[a_].test_alerts if a_ else 0
-            bands.append((a_, b_, (m.loc[b_].caught - ca) / max(m.loc[b_].test_alerts - aa, 1)))
-        parts = [f"{pct(p_)} in the {'first' if k == 0 else ('last' if k == len(bands) - 1 else 'next')} 100"
-                 for k, (_, _, p_) in enumerate(bands)]
-        top_n = sum(1 for *_, p_ in bands if p_ >= PRIORITY_PRECISION) * 100
-        out.append(["Prioritisation", "Share of alerts that are laundering, in score order: " + "; ".join(parts) + " a day.",
-                    (f"Work alerts in score order and review the first {top_n} a day first; " if top_n else
-                     "Work alerts in score order; ") +
-                    f"the last band ({pct(bands[-1][2])}) is the first to defer when capacity is short.",
-                    "Risk-based alert prioritisation", "Value of extra capacity"])
-    if ind is not None:
-        g = ind[(ind.test_lift >= GUIDE_LIFT) & (ind.test_recall >= GUIDE_SHARE)].sort_values("test_lift", ascending=False)
-        drivers = ", ".join(sg.sort_values("rank").head(3).label)
-        if len(g):
-            flags = "; ".join(f"{r.indicator} ({r.test_lift:.0f}x the base rate, in {pct(r.test_recall)} of laundering)"
-                              for r in g.itertuples())
-            out.append(["Investigation", f"Red flags most associated with laundering on the test days: {flags}. The current "
-                        f"model weighs {drivers} most.",
-                        f"Investigator guidance: review the {', '.join(g.indicator).lower()} evidence first, and check "
-                        f"{drivers} on every alert.", "Typology red-flag indicators", "Red flags by lift"])
-    if combos is not None and len(combos):
-        top = combos.iloc[-1]
-        base = float(kpis.laundering_rate_pct) / 100
-        ratio = top.rate / base if base else 0
-        out.append(["Model development", f"Transfers with {top.indicators} red flags are {pct(top.rate)} laundering, "
-                    f"{ratio:.0f}x the average, yet the model alerts {pct(top.model_alerted)} of them (launch evaluation).",
-                    "Candidate for the next model change: add the red-flag count as a feature, assessed as a challenger."
-                    if ratio >= CANDIDATE_RATIO and top.model_alerted < CANDIDATE_ALERTED else
-                    "No change: the model already reflects the concentration of red flags.",
-                    "Champion–challenger", "Red flags by lift"])
-    if vdays is not None:
-        d = vdays[vdays.live_version != vdays.live_version.iloc[0]]
-        if len(d):
-            gain, base_ = int((d.live_caught - d.frozen_caught).sum()), int(d.frozen_caught.sum())
-            out.append(["Retraining", f"On the days after the first retrain, the live model detected {gain} more laundering "
-                        f"transfers than v1.0 left unchanged ({gain / base_:+.0%}, top {int(d.budget.iloc[0])} a day).",
-                        "Keep daily retraining as the default, promoted on schedule." if gain > 0 else
-                        "Review the retraining schedule: retraining did not improve detection.",
-                        "Ongoing monitoring (SR 11-7)", "Feature drift, Data tab"])
-    return out
+def volume_threshold_chart(height: int) -> go.Figure:
+    thr = chosen_threshold()
+    sw = sweep.sort_values("threshold")
+    fig = go.Figure()
+    for split, name, color in (("valid", "Validation days", RULES), ("test", "Test days", MODEL)):
+        fig.add_scatter(x=sw.threshold, y=sw[f"{split}_alerts_per_day"], mode="lines", name=name,
+                        line=dict(color=color, width=2.5), customdata=np.stack([sw[f"{split}_recall"]], axis=-1),
+                        hovertemplate=f"{name}: %{{y:,.0f}} alerts a day at threshold %{{x:.4f}} · detection "
+                                      "%{customdata[0]:.1%}<extra></extra>")
+    fig.add_hline(y=DEFAULT_BUDGET, line=dict(color=INK_2, dash="dash", width=1), annotation_text=f"budget {DEFAULT_BUDGET} a day",
+                  annotation_position="top right", annotation_font_color=INK_2)
+    if thr is not None:
+        fig.add_vline(x=thr, line=dict(color=STATUS["breach"], dash="dash", width=1), annotation_text=f"chosen {thr:.4f}",
+                      annotation_position="top left", annotation_font_color=INK_2)
+    fig.update_xaxes(type="log", title="Probability threshold (log scale)")
+    fig.update_yaxes(type="log", title="Alerts per day (log scale)")
+    return style(fig, height, hover="x unified")
 
 
-def capacity_chart(height: int) -> go.Figure:
-    rec, cs = recommended_budget()
-    cs = cs[cs.frm >= 100]
-    x = [f"{a_:,}→{b_:,}" for a_, b_ in zip(cs.frm, cs.to)]
-    col = [MODEL if (b_ <= rec and a_ >= DEFAULT_BUDGET) else (MODEL_PALE if b_ <= DEFAULT_BUDGET else RULES)
-           for a_, b_ in zip(cs.frm, cs.to)]
-    fig = go.Figure(go.Bar(x=x, y=cs.share, marker_color=col, customdata=np.stack([cs.reviews, cs.extra_caught], axis=-1),
-                           hovertemplate="%{x} a day: %{y:.0%} of the extra alerts are laundering<br>%{customdata[0]:.1f} "
-                                         "reviews per extra case<extra></extra>"))
-    fig.add_hline(y=1 / MAX_REVIEWS_PER_CASE, line=dict(color=INK_2, dash="dash", width=1),
-                  annotation_text=f"limit: {MAX_REVIEWS_PER_CASE} reviews per case", annotation_position="top right",
-                  annotation_font_color=INK_2)
-    fig.update_yaxes(tickformat=".0%", range=[0, 1.05], title="Extra alerts that are laundering")
-    fig.update_xaxes(title="Budget step (alerts a day)", tickangle=-30)
+def search_chart(srch: list, height: int) -> go.Figure:
+    d = pd.DataFrame(srch)
+    d["setting"] = [f"lr {a_:g} · {b_} leaves · min {c_}" for a_, b_, c_ in zip(d.learning_rate, d.max_leaf_nodes, d.min_samples_leaf)]
+    fig = go.Figure(go.Bar(y=d.setting, x=d.valid_pr_auc, orientation="h",
+                           marker_color=[MODEL if c_ else MODEL_PALE for c_ in d.chosen],
+                           text=[f"{v:.3f}" + (" chosen" if c_ else "") for v, c_ in zip(d.valid_pr_auc, d.chosen)],
+                           textposition="outside", cliponaxis=False, customdata=d.trees,
+                           hovertemplate="%{y}<br>%{x:.3f} with %{customdata} trees<extra></extra>"))
+    fig.update_yaxes(autorange="reversed", showgrid=False)
+    fig.update_xaxes(range=[0, d.valid_pr_auc.max() * 1.3], showticklabels=False)
     return style(fig, height, legend=False)
 
 
-def redflag_chart(height: int) -> go.Figure:
-    t = ind[ind.test_lift > 0].sort_values("test_lift")
-    guide = (t.test_lift >= GUIDE_LIFT) & (t.test_recall >= GUIDE_SHARE)
-    fig = go.Figure(go.Bar(y=t.indicator, x=t.test_lift, orientation="h", marker_color=[MODEL if g_ else RULES for g_ in guide],
-                           customdata=t.test_recall, text=[f"{v:.1f}x" for v in t.test_lift], textposition="outside",
-                           cliponaxis=False, hovertemplate="%{y}: %{x:.1f}x the base rate · in %{customdata:.0%} of laundering"
-                                                           "<extra></extra>"))
-    fig.add_vline(x=1, line=dict(color=INK_2, dash="dash", width=1))
-    fig.update_xaxes(type="log", title="Laundering rate when the flag fires, against the base rate (log scale)")
-    fig.update_yaxes(showgrid=False)
-    return style(fig, height, legend=False)
+def tuning_rows(thr: float | None) -> list[list]:
+    prm = (ADOPTED.params if ADOPTED is not None and isinstance(ADOPTED.get("params"), dict) else {}) or {}
+    trees = int(ADOPTED.trees) if ADOPTED is not None and pd.notna(ADOPTED.get("trees")) else None
+    ind = "Indirect: changes how scores are spread, so the same threshold gives a different volume"
+    search = "Starting setting; the parameter search (v1.2) found no better one"
+    return [
+        ["Alert budget", f"{DEFAULT_BUDGET} a day", "None", "Sets the daily volume directly",
+         "Highest F1 on the validation days (threshold decision chart)"],
+        ["Probability threshold", f"{thr:.4f}" if thr is not None else "—", "None: applied after scoring",
+         "Higher threshold, fewer alerts", "Set on the validation days to give the budget; reset at each retrain on its "
+         "assessment day"],
+        ["Learning rate", f"{prm.get('learning_rate', '—')}", "Size of each tree's step; lower generalises better", ind, search],
+        ["Maximum leaves per tree", f"{prm.get('max_leaf_nodes', '—')}", "Complexity of each tree", ind, search],
+        ["Minimum transfers per leaf", f"{prm.get('min_samples_leaf', '—')}", "Stops a tree learning from a handful of cases",
+         ind, search],
+        ["L2 regularisation", f"{prm.get('l2_regularization', '—')}", "Shrinks leaf values", ind, "Starting setting"],
+        ["Number of trees", f"{trees}" if trees else "—", "More trees fit the training days more closely", ind,
+         "Chosen on validation PR-AUC, checked every 10 trees"],
+        ["Training window", "4 batches, sliding", "How recent the learned behaviour is", ind, "Set in advance; an expanding "
+         "window is the alternative"],
+        ["Retraining frequency", "Every batch", "Keeps features and scores current", "Threshold reset at each retrain",
+         "Set in advance; retrains are promoted on schedule"],
+        ["Class imbalance", "No resampling or class weights", "Scores stay on the true base rate (about 0.1%)",
+         "Volume controlled by the threshold", "The budget sets the cut-off, so resampling is not needed"],
+    ]
 
 
-def insights() -> None:
-    rows_a = analytical_insights()
-    rows = findings()
-    n_high = sum(r[0][1] == "High" for r in rows)
-    imp = lineage_importance()
-    top = (CURRENT, sg.sort_values("rank").iloc[0].label) if len(sg) else None
-    rec, _ = recommended_budget()
+def model_tuning() -> None:
+    thr = chosen_threshold()
+    ch = sweep[sweep.chosen].iloc[0] if sweep is not None and sweep.chosen.any() else None
     kpi_row([
-        dict(label="Recommended capacity", value=f"{rec:,} a day",
-             delta=(f"{(at_budget('model', rec).recall - at_budget('model', DEFAULT_BUDGET).recall) * 100:+.0f} pts detection"
-                    if rec != DEFAULT_BUDGET else "hold at current"), color="off",
-             help=f"Below-the-line analysis: the highest budget where each extra block of alerts needs at most "
-                  f"{MAX_REVIEWS_PER_CASE} reviews per extra case."),
-        dict(label="Recommendations", value=str(len(rows_a)), help="Findings from the analysis, each with a recommendation."),
-        dict(label="Control findings", value=str(len(rows)), delta=f"{n_high} high severity", color="off",
-             help="Failed validation tests and monitoring checks outside their limits."),
-        dict(label="Top risk driver", value=top[1] if top else "—", delta=f"current model {top[0]}" if top else None, color="off",
-             help="The most important feature of the current model, by mean absolute SHAP."),
+        dict(label="Probability threshold", value=f"{thr:.4f}" if thr is not None else "—", delta="chosen on validation",
+             color="off", help="Transfers scoring at or above this are alerted. Set to give the default budget on the "
+                               "validation days."),
+        dict(label="Alerts per day at threshold", value=f"{ch.valid_alerts_per_day:,.0f}" if ch is not None else "—",
+             delta=f"test days {ch.test_alerts_per_day:,.0f}" if ch is not None else None, color="off",
+             help="Validation days (where the threshold was set) and test days (unchanged threshold)."),
+        dict(label="ROC-AUC", value=f"{kpis_launch.model_roc_auc:.3f}", delta="test days, v1.0", color="off",
+             help="Area under the ROC curve. High at a 0.1% base rate even for weak models, so the alert volume and "
+                  "precision decide the threshold, not the ROC-AUC."),
+        dict(label="Trees", value=str(int(ADOPTED.trees)) if ADOPTED is not None else "—", delta="chosen on validation",
+             color="off", help="Number of boosting trees, chosen where validation PR-AUC was highest."),
     ])
-    with panel(st.container(), "Insights and recommendations",
-               "What the analysis shows and what it recommends · each follows an established method"):
-        st.markdown(table_html(["Area", "Insight", "Recommendation", "Basis", "Evidence"], rows_a,
-                               widths=[10, 38, 30, 11, 11]), unsafe_allow_html=True)
-        st.caption(f"**Recommendation rules**, set in advance like a tuning policy. Capacity (below-the-line productivity): "
-                   f"staff an extra block of alerts only if it needs at most "
-                   f"{MAX_REVIEWS_PER_CASE} reviews per extra case found. Prioritisation: bands at least "
-                   f"{PRIORITY_PRECISION:.0%} laundering are worked first. Investigator guidance: red flags at least "
-                   f"{GUIDE_LIFT}x the base rate and present in at least {GUIDE_SHARE:.0%} of laundering. Model change "
-                   f"candidate: a signal at least {CANDIDATE_RATIO}x the base rate that the model alerts less than "
-                   f"{CANDIDATE_ALERTED:.0%} of the time.")
-    a, b = st.columns(2)
-    with panel(a, "Value of extra capacity", f"{'Live record' if LIVE_REC else 'Test days'} · share of each extra block of "
-               "alerts that is laundering · pale = within the current budget, blue = recommended step"):
-        show(capacity_chart(330), "in_capacity")
-    with panel(b, "Red flags by lift", "Test days · blue = flags in the investigator guidance"):
-        if ind is None:
-            pending()
-        else:
-            show(redflag_chart(330), "in_flags")
-    with panel(st.container(), "Control findings and responses",
-               "Every failed validation test and monitoring check outside its limits · severity, urgency and response follow "
-               "the decision policy below"):
-        st.markdown(table_html(["Severity", "Check", "Source", "Result", "Urgency", "Response", "Status"], rows, bold=1,
-                               status=(0, 6), widths=[8, 13, 9, 20, 9, 32, 9]), unsafe_allow_html=True)
-        st.caption(f"**Decision policy.** The rating sets the urgency. High (a failed test or a breach) is "
-                   f"{RESPONSE['breach'][1]}: {RESPONSE['breach'][2]}. Medium (a warning) is {RESPONSE['warn'][1]}: "
-                   f"{RESPONSE['warn'][2]}. The check sets the response, from a template per check type filled with the "
-                   "finding's own figures. A finding stays open until the data shows the response working.")
+    section("Threshold selection", "The probability threshold turns scores into alerts. It is read off two charts: the ROC "
+                                   "curve, which shows the detection and false-positive rates a threshold gives, and the alert "
+                                   "volume at each threshold. The threshold that gives the daily budget on the validation days, "
+                                   "where F1 is highest, is chosen.")
+    if roc is None or sweep is None:
+        pending()
+    else:
+        a, b = st.columns(2)
+        with panel(a, "ROC curve", "Launch model · false-positive rate on a log scale, where an alert budget operates · dot = "
+                                   "chosen threshold"):
+            show(roc_chart(330), "mt_roc")
+        with panel(b, "Alert volume by probability threshold", "Launch model · alerts per day at each threshold · dashed = "
+                                                               "budget and chosen threshold"):
+            show(volume_threshold_chart(330), "mt_volume")
     a, b = st.columns([1.2, 1])
-    n_rows = len({f for rr in ranks(imp).values() for f in rr}) if imp else 0
-    with panel(a, "Feature importance by version", "All features, in the current model's order · shade = mean absolute SHAP · "
-               "# = rank · ↑↓ = moved 10+ places since the previous version"):
-        if imp:
-            show(importance_heatmap(imp, 60 + 21 * n_rows), "in_imp")
+    with panel(a, "Threshold decision", f"Validation days · precision, recall and F1 at each budget · F1 is highest at "
+                                        f"{DEFAULT_BUDGET} a day"):
+        show(threshold_chart(300), "mt_threshold")
+    with panel(b, "Selected threshold", "What the chosen threshold gives"):
+        if ch is not None:
+            m_ = op_launch[(op_launch.method == "model") & (op_launch.budget_per_day == DEFAULT_BUDGET)].iloc[0]
+            f1 = 2 * m_.valid_precision * m_.valid_recall / (m_.valid_precision + m_.valid_recall)
+            st.markdown(
+                f"- **Threshold**: {thr:.4f}\n"
+                f"- **Validation days**: {ch.valid_alerts_per_day:,.0f} alerts a day, detection {pct(ch.valid_recall)}, "
+                f"precision {pct(ch.valid_precision)}, false-positive rate {ch.valid_fpr:.3%}\n"
+                f"- **Test days**, threshold unchanged: {ch.test_alerts_per_day:,.0f} alerts a day, detection "
+                f"{pct(ch.test_recall)}, precision {pct(ch.test_precision)}\n"
+                f"- **Why**: F1 on the validation days is highest at {DEFAULT_BUDGET} alerts a day ({f1:.2f}); a higher "
+                "threshold would miss more laundering, a lower one would add alerts that are mostly legitimate.\n"
+                "- **After launch**: each retrain resets the threshold on its assessment day so that the volume stays at "
+                "the budget.")
         else:
             pending()
-    with panel(b, "Detection by laundering pattern", f"{'Live record' if LIVE_REC else 'Test days'} · "
-               f"{DEFAULT_BUDGET} alerts per day · criterion 30% per pattern"):
-        if typ is None:
+    section("Score distribution by batch", BATCH_NOTE + " How each batch's scores sit against the cut-off explains why the "
+                                                        "daily alert volume moves.")
+    with panel(st.container(), "Score distribution", "Pick a batch · grey = the days the live model's threshold was set on, "
+                                                    "blue = the batch · dashed = threshold for the default budget"):
+        if sbins is None:
             pending()
         else:
-            show(typology_chart(max(320, 60 + 21 * n_rows)), "in_typ")
+            dts = sorted(sbins.date.unique())
+            dsel = st.selectbox("Batch", dts, index=len(dts) - 1, key="mt_sday", format_func=day, label_visibility="collapsed")
+            show(score_chart(dsel, 320), "mt_scores")
+    section("Tuning parameters", "Parameters that affect the model and the alert volume, their values, and how each was set.")
+    with panel(st.container(), "Parameters", "Current values and their effect"):
+        st.markdown(table_html(["Parameter", "Value", "Effect on the model", "Effect on alert volume", "How it was set"],
+                               tuning_rows(thr), widths=[16, 13, 24, 22, 25]), unsafe_allow_html=True)
+    srch = None
+    if steps is not None and "search" in steps.columns:
+        s_ = steps[steps.search.apply(lambda x: isinstance(x, list) and len(x) > 0)]
+        srch = s_.search.iloc[0] if len(s_) else None
+    if srch:
+        with panel(st.container(), "Parameter search", "v1.2 · each setting trained on the first three days of its window and "
+                                                       "scored on the fourth (PR-AUC)"):
+            show(search_chart(srch, 240), "mt_search")
 
 
 def validation_monitoring() -> None:
-    with panel(st.container(), "Threshold decision",
-               f"Validation days, v1.0 at launch · F1 is highest at {DEFAULT_BUDGET} alerts per day, set as the default"):
-        show(threshold_chart(300), "doc_threshold")
     with panel(st.container(), "Validation tests",
                (f"{N_PASS} of {len(vtests)} passed · run once on v1.0 before launch · criteria are illustrative and would be "
                 "agreed with model risk") if vtests is not None else None):
@@ -1597,62 +1766,142 @@ def validation_monitoring() -> None:
                 for c in sorted(CHECKS, key=lambda c: order.index(CHECK_CAT.get(c["check"], order[-1])))]
         st.markdown(table_html(["Check", "Category", "Definition", "Frequency", "Breakdown", "Value", "Limits", "Status"], rows,
                                status=7, widths=[10, 9, 22, 7, 17, 13, 14, 8]), unsafe_allow_html=True)
+    rows = findings()
+    with panel(st.container(), "Control findings and responses",
+               "Every failed validation test and monitoring check outside its limits · severity, urgency and response follow "
+               "the decision policy below"):
+        if rows:
+            st.markdown(table_html(["Severity", "Check", "Source", "Result", "Urgency", "Response", "Status"], rows, bold=1,
+                                   status=(0, 6), widths=[8, 13, 9, 20, 9, 32, 9]), unsafe_allow_html=True)
+        else:
+            st.success("No open findings.")
+        st.caption(f"**Decision policy.** The rating sets the urgency. High (a failed test or a breach) is "
+                   f"{RESPONSE['breach'][1]}: {RESPONSE['breach'][2]}. Medium (a warning) is {RESPONSE['warn'][1]}: "
+                   f"{RESPONSE['warn'][2]}. The check sets the response, from a template per check type filled with the "
+                   "finding's own figures. A finding stays open until the data shows the response working.")
+    a, b = st.columns([1.3, 1])
+    with panel(a, "Model drift", "PSI of every numeric feature against the training days of the model live that day, and of "
+                                 "the current model on the last day · green = stable, amber = watch, red = breach"):
+        show(psi_heatmap(60 + 21 * fdrift.label.nunique()), "doc_psi")
+    with b:
+        with panel(st.container(), "Largest drift: retrained against unchanged",
+                   "Largest feature PSI each test day · live model retrained daily against v1.0 unchanged"):
+            if vdays is None:
+                pending()
+            else:
+                show(drift_chart(300), "doc_drift")
+        with panel(st.container(), "Detection by laundering pattern", f"{'Live record' if LIVE_REC else 'Test days'} · "
+                   f"{DEFAULT_BUDGET} alerts per day · criterion 30% per pattern"):
+            if typ is None:
+                pending()
+            else:
+                show(typology_chart(300), "doc_typ")
 
 
-# ---------- Alerts: the queue and why each alert fired ----------
+# ---------- Alerts: the queue, filters, and why each alert fired ----------
+def alert_feature_chart(q: pd.DataFrame, feature: str, height: int) -> go.Figure:
+    col = f"f_{feature}"
+    fig = go.Figure()
+    for outcome, color in (("Laundering", MODEL), ("Not laundering", RULES)):
+        v = pd.to_numeric(q[q.outcome == outcome][col], errors="coerce").dropna()
+        fig.add_histogram(x=v, name="Actual: laundering" if outcome == "Laundering" else "Actual: legitimate",
+                          marker_color=color, opacity=0.75, nbinsx=30,
+                          hovertemplate="%{x}: %{y} alerts<extra></extra>")
+    fig.update_layout(barmode="overlay")
+    fig.update_xaxes(title=FEATURE_NAMES.get(feature, feature))
+    fig.update_yaxes(title="Alerts")
+    return style(fig, height)
+
+
 def alerts() -> None:
-    fm, fr = fp_rate(m_row), fp_rate(r_row)
+    fm, fh = fp_rate(m_row), fp_rate(h_row)
     kpi_row([
-        dict(label="Detected", value=num(m_row.caught), delta=f"{m_row.caught - r_row.caught:+,.0f} vs baseline",
-             help=f"Laundering transfers alerted over the test days at {budget:,} alerts per day. Baseline rules: {num(r_row.caught)}."),
-        dict(label="Missed", value=num(m_row.missed), delta=f"{m_row.missed - r_row.missed:+,.0f} vs baseline", color="inverse",
-             help=f"Laundering transfers not alerted. Baseline rules: {num(r_row.missed)}."),
+        dict(label="Detected", value=num(m_row.caught), delta=f"{m_row.caught - h_row.caught:+,.0f} vs historical",
+             help=f"Laundering transfers alerted over the test days at {budget:,} alerts a day. Historical baseline: {num(h_row.caught)}."),
+        dict(label="Missed", value=num(m_row.missed), delta=f"{m_row.missed - h_row.missed:+,.0f} vs historical", color="inverse",
+             help=f"Laundering transfers not alerted. Historical baseline: {num(h_row.missed)}."),
         dict(label="False positives", value=num(m_row.false_alarms), color="inverse",
-             delta=f"{m_row.false_alarms - r_row.false_alarms:+,.0f} vs baseline",
-             help=f"Legitimate transfers alerted. Baseline rules: {num(r_row.false_alarms)}."),
+             delta=f"{m_row.false_alarms - h_row.false_alarms:+,.0f} vs historical",
+             help=f"Legitimate transfers alerted. Historical baseline: {num(h_row.false_alarms)}."),
         dict(label="Alert precision", value=pct(1 - fm) if not pd.isna(fm) else "—",
-             delta=f"{((1 - fm) - (1 - fr)) * 100:+.0f} pts vs baseline" if not (pd.isna(fm) or pd.isna(fr)) else None,
+             delta=f"{((1 - fm) - (1 - fh)) * 100:+.0f} pts vs historical" if not (pd.isna(fm) or pd.isna(fh)) else None,
              help="Share of alerts that are laundering."),
     ])
-    q = queue.set_index("alert_id")
-    ids = list(q.index)
-    has_grounds = "grounds" in queue.columns
+    st.caption(f"Alerts are raised per transfer, at the default budget of {DEFAULT_BUDGET} a day. In production, alerts on "
+               "the same account would be grouped into one case for review.")
+    q = queue.copy()
+    feats = [c_[2:] for c_ in q.columns if c_.startswith("f_") and pd.to_numeric(q[c_], errors="coerce").notna().mean() > 0.5]
+    flags = sorted({f_ for g_ in q.get("indicators", pd.Series(dtype=object)) if isinstance(g_, list) for f_ in g_})
+    with st.container(border=True):
+        card_head("Filters", None)
+        c1, c2, c3, c4 = st.columns(4)
+        fmt_sel = c1.multiselect("Payment format", sorted(q.format.dropna().unique()), key="al_fmt")
+        flag_sel = c2.multiselect("Red flag", flags, key="al_flag")
+        out_sel = c3.segmented_control("Actual outcome", ["All", "Laundering", "Legitimate"], default="All", key="al_out")
+        ver_sel = c4.multiselect("Model", sorted(q.version.dropna().unique()), key="al_ver") if "version" in q.columns else []
+        fsel, frange = None, None
+        if feats:
+            order = [f_ for f_ in sg.sort_values("rank").feature if f_ in feats] + [f_ for f_ in feats if f_ not in set(sg.feature)]
+            d1, d2 = st.columns([1, 2])
+            fsel = d1.selectbox("Feature", order, key="al_feat", format_func=lambda f: FEATURE_NAMES.get(f, f))
+            vals = pd.to_numeric(q[f"f_{fsel}"], errors="coerce").dropna()
+            if len(vals) and vals.min() < vals.max():
+                lo_, hi_ = float(vals.min()), float(vals.max())
+                frange = d2.slider(f"{FEATURE_NAMES.get(fsel, fsel)} range", lo_, hi_, (lo_, hi_), key=f"al_rng_{fsel}")
+    m = pd.Series(True, index=q.index)
+    if fmt_sel:
+        m &= q.format.isin(fmt_sel)
+    if flag_sel:
+        m &= q.indicators.apply(lambda g_: isinstance(g_, list) and any(f_ in g_ for f_ in flag_sel))
+    if out_sel == "Laundering":
+        m &= q.outcome == "Laundering"
+    elif out_sel == "Legitimate":
+        m &= q.outcome != "Laundering"
+    if ver_sel:
+        m &= q.version.isin(ver_sel)
+    if fsel and frange:
+        v_ = pd.to_numeric(q[f"f_{fsel}"], errors="coerce")
+        m &= v_.between(frange[0], frange[1]) | (v_.isna() & (frange[0] <= v_.min()))
+    qf = q[m].reset_index(drop=True)
+    has_grounds = "grounds" in qf.columns
     a, b = st.columns([2, 1])
-    with panel(a, "Alert queue", f"Sample of {len(q)} alerts from the {'live record' if LIVE_REC else 'test days'} · select a row "
-               "to review"):
+    with panel(a, "Alert queue", f"{len(qf):,} of {len(q):,} alerts from the {'live record' if LIVE_REC else 'test days'} · "
+               "select a row to see its grounds and score breakdown"):
         view = pd.DataFrame({
-            "Alert": ids,
-            "Time": q.time.to_numpy(),
-            **({"Model": q.version.to_numpy()} if "version" in q.columns else {}),
-            "Amount": [f"${v:,.0f}" for v in q.amount_usd],
-            "Score": q.score.to_numpy(),
-            "Red flags": [len(g) for g in q.grounds] if has_grounds else [0] * len(q),
-            "Primary driver": q.reason_1.to_numpy(),
-            "Outcome": q.outcome.to_numpy(),
+            "Alert": qf.alert_id,
+            "Time": qf.time,
+            **({"Model": qf.version} if "version" in qf.columns else {}),
+            "Amount": [f"${v:,.0f}" for v in qf.amount_usd],
+            "Score": qf.score,
+            "Predicted": "Suspicious",
+            "Actual": qf.outcome.map({"Laundering": "Laundering"}).fillna("Legitimate"),
+            "Red flags": [len(g_) if isinstance(g_, list) else 0 for g_ in qf.grounds] if has_grounds else 0,
+            "Primary driver": qf.reason_1,
         })
-        event = st.dataframe(
-            view, hide_index=True, height=330, on_select="rerun", selection_mode="single-row", key="queue",
-            column_config={"Score": st.column_config.ProgressColumn("Score", min_value=0.0, max_value=1.0, format="%.2f")},
-        )
+        event = st.dataframe(view, hide_index=True, height=330, on_select="rerun", selection_mode="single-row", key="queue",
+                             column_config={"Score": st.column_config.ProgressColumn("Score", min_value=0.0, max_value=1.0,
+                                                                                     format="%.2f")})
         try:
             sel = event.selection.rows
         except AttributeError:
             sel = []
-        if sel and st.session_state.get("_qsel") != sel[0]:
-            st.session_state["_qsel"] = sel[0]
-            st.session_state["alert"] = ids[sel[0]]
-    with panel(b, "Grounds for suspicion", "Red flags raised for the selected alert"):
-        alert = st.selectbox("Alert", ids, key="alert", label_visibility="collapsed",
-                             format_func=lambda a_: f"{a_} · ${q.loc[a_, 'amount_usd']:,.0f} · score {q.loc[a_, 'score']:.2f}")
-        qa = q.loc[alert]
+    if not len(qf):
+        with b:
+            st.info("No alert matches the filters.")
+        return
+    qa = qf.iloc[sel[0] if sel and sel[0] < len(qf) else 0]
+    alert = qa.alert_id
+    with panel(b, "Grounds for suspicion", f"{alert} · red flags raised for the selected alert"):
         chips = [qa["time"], qa["format"], f"${qa['amount_usd']:,.0f}", f"score {qa['score']:.3f}"]
+        if "version" in qa:
+            chips.append(f"model {qa['version']}")
         if has_grounds and pd.notna(qa.get("top_pct")):
             chips.append(f"top {pct(qa['top_pct'])} of the day")
         st.markdown("<div class='fc-chips'>" + "".join(f"<span>{escape(str(x)).replace('$', '&#36;')}</span>" for x in chips if x)
                     + "</div>", unsafe_allow_html=True)
-        if has_grounds and len(qa["grounds"]):
-            items = "".join(f"<li>{escape(g).replace('$', '&#36;')}<span class='i'>{escape(i_)}</span></li>"
-                            for g, i_ in zip(qa["grounds"], qa["indicators"]))
+        if has_grounds and isinstance(qa["grounds"], list) and len(qa["grounds"]):
+            items = "".join(f"<li>{escape(g_).replace('$', '&#36;')}<span class='i'>{escape(i_)}</span></li>"
+                            for g_, i_ in zip(qa["grounds"], qa["indicators"]))
             st.markdown(f"<ul class='fc-grounds'>{items}</ul>", unsafe_allow_html=True)
             cw = [typology_name(x) for x in qa["consistent_with"]]
             if cw:
@@ -1660,26 +1909,35 @@ def alerts() -> None:
         else:
             items = "".join(f"<li>{escape(str(qa[k])).replace('$', '&#36;')}</li>" for k in ("reason_1", "reason_2", "reason_3") if qa[k])
             st.markdown(f"<ul class='fc-grounds'>{items}</ul>", unsafe_allow_html=True)
-        truth = qa["outcome"] + (f" · {qa['typology']}" if qa["typology"] and qa["typology"] != "—" else "")
-        st.caption(f"Label (synthetic data): {truth}")
-    with panel(st.container(), "Score breakdown", "Contribution of each feature to the selected alert's score (SHAP, log-odds)"):
-        s = sl[sl.alert_id == alert].sort_values("rank")
-        base, fin = float(s.base_value.iloc[0]), float(s.score_logit.iloc[0])
-        names = [f"{lab}: {value_text(f_, v)}" if value_text(f_, v) else lab for f_, lab, v in zip(s.feature, s.label, s.value)]
-        fig = go.Figure(go.Waterfall(
-            orientation="h", base=base, y=names + ["Score"], x=list(s.shap) + [0],
-            measure=["relative"] * len(s) + ["total"],
-            increasing=dict(marker=dict(color=MODEL)), decreasing=dict(marker=dict(color="#c3c2b7")),
-            totals=dict(marker=dict(color="#3a3936")),
-            text=[f"{v:+.1f}" for v in s.shap] + [f"{fin:.1f}"], textposition="outside", cliponaxis=False,
-            connector=dict(line=dict(color=GRID)),
-            hovertemplate="%{y}<br>%{x:+.2f} log-odds<extra></extra>",
-        ))
-        fig.add_vline(x=base, line=dict(color=INK_2, dash="dash", width=1),
-                      annotation_text=f"base value {base:.1f}", annotation_position="top", annotation_font_color=INK_2)
-        fig.update_yaxes(autorange="reversed", showgrid=False)
-        fig.update_xaxes(title=None, gridcolor=GRID)
-        show(style(fig, 330, legend=False), "rev_wf")
+        truth = ("Laundering" if qa["outcome"] == "Laundering" else "Legitimate") + (
+            f" · {typology_name(qa['typology'])}" if qa["typology"] and qa["typology"] != "—" else "")
+        st.caption(f"Predicted: suspicious · Actual (synthetic label): {truth}")
+    a, b = st.columns([1.2, 1])
+    with panel(a, "Score breakdown", f"{alert} · contribution of each feature to the score (SHAP, log-odds)"):
+        s_ = sl[sl.alert_id == alert].sort_values("rank")
+        if not len(s_):
+            pending()
+        else:
+            base, fin = float(s_.base_value.iloc[0]), float(s_.score_logit.iloc[0])
+            names = [f"{lab}: {value_text(f_, v)}" if value_text(f_, v) else lab for f_, lab, v in zip(s_.feature, s_.label, s_.value)]
+            fig = go.Figure(go.Waterfall(
+                orientation="h", base=base, y=names + ["Score"], x=list(s_.shap) + [0],
+                measure=["relative"] * len(s_) + ["total"],
+                increasing=dict(marker=dict(color=MODEL)), decreasing=dict(marker=dict(color="#c3c2b7")),
+                totals=dict(marker=dict(color="#3a3936")),
+                text=[f"{v:+.1f}" for v in s_.shap] + [f"{fin:.1f}"], textposition="outside", cliponaxis=False,
+                connector=dict(line=dict(color=GRID)), hovertemplate="%{y}<br>%{x:+.2f} log-odds<extra></extra>"))
+            fig.add_vline(x=base, line=dict(color=INK_2, dash="dash", width=1),
+                          annotation_text=f"base value {base:.1f}", annotation_position="top", annotation_font_color=INK_2)
+            fig.update_yaxes(autorange="reversed", showgrid=False)
+            fig.update_xaxes(title=None, gridcolor=GRID)
+            show(style(fig, 330, legend=False), "rev_wf")
+    with panel(b, "Feature distribution among alerts", (f"{FEATURE_NAMES.get(fsel, fsel)} across the {len(qf):,} filtered "
+                                                         "alerts, by actual outcome") if fsel else "Feature values"):
+        if fsel:
+            show(alert_feature_chart(qf, fsel, 330), "al_dist")
+        else:
+            st.caption("Feature values appear after the next pipeline run.")
 
 
 # ---------- Documentation: versions (control), explainability, how the model works ----------
@@ -1705,14 +1963,15 @@ def documentation() -> None:
     section("Validation and monitoring", "The tests v1.0 passed or failed before launch, and the monitoring checks on the "
                                          + ("live record" if LIVE_REC else "test days") + ", each with its purpose and limits.")
     validation_monitoring()
-    section("Explainability", "SHAP values measure each feature's contribution to a transfer's score, in log-odds; for each "
-                              "transfer they sum exactly to the model's output.")
+    section("Explainability", "SHAP values measure each feature's contribution to a transfer's score, in log-odds, and sum "
+                              "exactly to the model's output. Information value and weight of evidence measure each feature's "
+                              "standalone relationship with laundering on the training days.")
     explain_charts()
     section("Model", "How a transfer is scored and becomes an alert, and the model card.")
     how_it_works()
-    section("Baseline rules", "A minimal rule set to illustrate how a current monitoring system might operate. It is the "
-                              "baseline the model is compared with. Thresholds are tuned on the training days; the rules "
-                              "play no part in training the model.")
+    section("Rules benchmark", "A minimal rule set illustrating how a current rules-based monitoring system might operate, "
+                               "kept as a benchmark. Thresholds are tuned on the training days; the rules play no part in "
+                               "training the model.")
     rules_table()
 
 
@@ -1821,6 +2080,36 @@ def explain_charts() -> None:
         fig.update_yaxes(tickvals=list(range(len(feats))), ticktext=[labels[f_] for f_ in feats][::-1], showgrid=False)
         fig.update_xaxes(title="SHAP value (log-odds)")
         show(style(fig, 420, legend=False), "mod_swarm")
+    if fiv is not None:
+        a, b = st.columns([1.15, 1])
+        with panel(a, "Information value by feature", "Training days · standalone predictive power of each feature · dotted "
+                                                      "lines = weak, medium and strong · label = value · rank in the current model"):
+            show(iv_chart(60 + 20 * len(fiv)), "exp_iv")
+        with b:
+            with panel(st.container(), "Weight of evidence by bin",
+                       "Training days · ln(share of laundering ÷ share of legitimate) per bin · above 0 = riskier than average"):
+                order = fiv.sort_values("iv", ascending=False)
+                feat = st.selectbox("Feature", list(order.feature), key="exp_woe", label_visibility="collapsed",
+                                    format_func=lambda f: f"{FEATURE_NAMES.get(f, f)} · IV {order.set_index('feature').iv[f]:.2f}")
+                show(woe_chart(feat, 300), "exp_woe_chart")
+            with panel(st.container(), "Interpretation", "Standalone strength against contribution in the model"):
+                strong = fiv[fiv.iv >= IV_BANDS[2][0]]
+                weak = fiv.merge(sg[["feature", "rank"]], on="feature")
+                weak = weak[(weak.iv < IV_BANDS[1][0]) & (weak["rank"] <= 10)]
+                st.markdown(
+                    f"- **{len(strong)} features are strong on their own** (information value above {IV_BANDS[2][0]}): "
+                    + ", ".join(FEATURE_NAMES.get(f, f) for f in strong.sort_values("iv", ascending=False).feature) + ".\n"
+                    + (f"- **{len(weak)} features rank in the model's top ten but are weak on their own**: "
+                       + ", ".join(FEATURE_NAMES.get(f, f) for f in weak.feature)
+                       + ". Their value comes from combinations with other features, which SHAP captures and information "
+                         "value does not."
+                       if len(weak) else "- Every top-ten feature in the model is also at least medium on its own."))
+    imp = lineage_importance()
+    if imp:
+        n_rows = len({f for rr in ranks(imp).values() for f in rr})
+        with panel(st.container(), "Feature importance by version", "All features, in the current model's order · shade = "
+                   "mean absolute SHAP · # = rank · ↑↓ = moved 10+ places since the previous version"):
+            show(importance_heatmap(imp, 60 + 21 * n_rows), "exp_imp")
 
 
 def story_strip() -> None:
@@ -1977,8 +2266,8 @@ def versions() -> None:
 
 # ---------- layout ----------
 view = st.segmented_control("View", VIEWS, key="view", on_change=keep, args=("view",), label_visibility="collapsed")
-if view in ("Overview", "Data", "Insights", "Alerts"):
+if view in ("Model Details", "Data", "Model Tuning", "Alerts"):
     st.caption(f"Live record {period(kpis.test_period)}: {LIVE_SEQ} · current model {CURRENT} · {budget:,} alerts a day"
                if LIVE_REC else f"Results for v1.0 at launch · test period {period(kpis.test_period)} · {budget:,} alerts a day")
-{"Introduction": introduction, "Overview": overview, "Data": data_tab, "Insights": insights, "Alerts": alerts,
- "Documentation": documentation}[view]()
+{"Introduction": introduction, "Model Details": model_details, "Data": data_tab, "Model Tuning": model_tuning,
+ "Alerts": alerts, "Documentation": documentation}[view]()
